@@ -1,4 +1,4 @@
-#include "webpage.h" // Ensure this file is in the same folder
+#include "webpage.h" // Gzipped dashboard (generated from dashboard.html by tools/embed_webpage.py)
 #include <Preferences.h> // Built-in ESP32 NVS (survives SD swaps & OTA)
 #include <Update.h>      // Built-in ESP32 OTA flash-writing helper
 #include <DallasTemperature.h>
@@ -46,12 +46,38 @@ int8_t buzzerPin = 32;         // -1 = disabled
 Preferences nvs;
 bool sdMounted = false;
 
-// Non-blocking hardware pin tester state (for identifying unknown boards)
+// Deferred reboot: HTTP handlers run on the async_tcp task, so they must never
+// delay()/restart inline (the response would never leave the socket). They
+// schedule a reboot instead and loop() performs it once the reply is flushed.
+unsigned long rebootAt = 0;
+void scheduleReboot(unsigned long inMs = 800) { rebootAt = millis() + inMs; if (rebootAt == 0) rebootAt = 1; }
+
+// Non-blocking hardware pin tester state (for identifying unknown boards).
+// The HTTP handler only queues a request; loop() owns every GPIO write.
 int8_t activeTestPin = -1;
 unsigned long activeTestEnd = 0;
 bool activeTestBlink = false;
 bool activeTestHigh = true;
 unsigned long activeTestToggleAt = 0;
+volatile int8_t pendingTestPin = -1;
+volatile uint8_t pendingTestMode = 0; // 0 = blink, 1 = high, 2 = low
+volatile uint16_t pendingTestMs = 1500;
+
+// Asynchronous DS18B20 probe scanner (POST /api/pin_scan starts it, GET polls).
+// Scanning blocks for ~750 ms per probe, which would trip the async_tcp task
+// watchdog if done inside the HTTP handler, so loop() runs it instead.
+enum ScanState : uint8_t { SCAN_IDLE = 0, SCAN_PENDING, SCAN_RUNNING, SCAN_DONE };
+volatile ScanState scanState = SCAN_IDLE;
+volatile bool scanIncludeOutputs = false; // also probe the configured relay/buzzer pins
+String scanResultJson = "[]";
+String scanSkippedJson = "[]";
+unsigned long scanFinishedAt = 0;
+
+// Local admin credentials for the web UI / T-Sense app (Basic Auth). The
+// password lives in NVS; put a file named /reset_password.txt on the SD card
+// and reboot to restore the factory default "admin".
+#define DEFAULT_ADMIN_PASSWORD "admin"
+String adminPassword = DEFAULT_ADMIN_PASSWORD;
 
 int relayOnLevel()  { return relayActiveLow ? LOW : HIGH; }
 int relayOffLevel() { return relayActiveLow ? HIGH : LOW; }
@@ -75,7 +101,7 @@ void setBuzzerOutput(bool on) {
 // stays fully local. Leave cloudUrl empty to disable cloud uploads entirely.
 #define CLOUD_URL "https://roomalert-receiver.elikplim-iot.workers.dev"
 #define CLOUD_UPLOAD_INTERVAL_MS 60000UL   // how often to push (default 60s)
-#define FW_VERSION "1.2.0"
+#define FW_VERSION "1.3.0"
 
 String cloudUrl = CLOUD_URL;
 // Unique id for this unit in the cloud DB. Defaults to "roomAlert-<last 3 MAC
@@ -83,6 +109,26 @@ String cloudUrl = CLOUD_URL;
 String cloudDeviceId = "";
 // Per-device secret key issued by the Render cloud server (sent as X-Device-Key).
 String cloudDeviceKey = "";
+
+// HTTPS certificate verification for cloud uploads + pull-OTA:
+//   TLS_AUTO     (default) verify the server against trusted root CAs. If the
+//                chain can't be verified, telemetry still falls back to an
+//                unverified connection (the data is authenticated by
+//                X-Device-Key), but firmware is NEVER flashed unless verified.
+//   TLS_STRICT   verify everything; never fall back.
+//   TLS_INSECURE legacy v1.2 behaviour (no verification; MD5 integrity only).
+enum TlsMode : uint8_t { TLS_AUTO = 0, TLS_STRICT = 1, TLS_INSECURE = 2 };
+uint8_t cloudTlsMode = TLS_AUTO;
+const char *tlsModeName(uint8_t m) { return m == TLS_STRICT ? "strict" : (m == TLS_INSECURE ? "insecure" : "auto"); }
+
+// Cloud uplink diagnostics, surfaced in /api/status so technicians get
+// immediate feedback after provisioning.
+int lastCloudCode = 0;              // HTTP status of last upload (<0 = transport error)
+unsigned long lastCloudAttemptAt = 0;
+unsigned long lastCloudOkAt = 0;
+bool lastCloudVerified = false;     // was the last upload over a verified TLS chain?
+bool cloudUploadRequested = false;  // set after /api/cloud_config to push immediately
+String lastOtaResult = "";
 
 String defaultDeviceId() {
     uint64_t mac = ESP.getEfuseMac();
@@ -107,11 +153,55 @@ String escapeJson(const String &in) {
     return out;
 }
 
+// Percent-encode a query-string value (device IDs/MACs sent to the cloud).
+String urlEncode(const String &in) {
+    static const char *hex = "0123456789ABCDEF";
+    String out;
+    out.reserve(in.length() * 3);
+    for (size_t i = 0; i < in.length(); i++) {
+        uint8_t c = (uint8_t)in[i];
+        if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') {
+            out += (char)c;
+        } else {
+            out += '%';
+            out += hex[c >> 4];
+            out += hex[c & 0x0F];
+        }
+    }
+    return out;
+}
+
+// Canonical cloud base URL: trimmed, no trailing slashes, no trailing
+// /api/telemetry (some technicians paste the full ingest URL). Returns false
+// for anything that isn't empty (= cloud disabled) or an http(s):// URL.
+bool normalizeCloudUrl(String &u) {
+    u.trim();
+    while (u.endsWith("/")) u.remove(u.length() - 1);
+    if (u.endsWith("/api/telemetry")) u.remove(u.length() - 14);
+    while (u.endsWith("/")) u.remove(u.length() - 1);
+    if (u.length() == 0) return true;
+    if (u.length() > 200) return false;
+    return u.startsWith("https://") || u.startsWith("http://");
+}
+
+// Zone names live one-per-line in /names.txt and inside JSON, so strip control
+// characters and cap the length.
+String sanitizeName(String s) {
+    String out;
+    for (size_t i = 0; i < s.length() && out.length() < 32; i++) {
+        char c = s[i];
+        if ((uint8_t)c >= 0x20 && c != 0x7F) out += c;
+    }
+    out.trim();
+    return out;
+}
+
 void saveCloudConfig() {
     if (nvs.begin("roomalert", false)) {
         nvs.putString("cloud_url", cloudUrl);
         nvs.putString("device_id", cloudDeviceId);
         nvs.putString("device_key", cloudDeviceKey);
+        nvs.putUChar("tls", cloudTlsMode);
         nvs.end();
     }
     if (sdMounted) {
@@ -135,12 +225,14 @@ void loadCloudConfig() {
     }
     File f = SD.open("/cloud.txt");
     if (f) {
-        String u = f.available() ? f.readStringUntil('\n') : "";
+        bool hasUrlLine = f.available();
+        String u = hasUrlLine ? f.readStringUntil('\n') : "";
         String id = f.available() ? f.readStringUntil('\n') : "";
         String key = f.available() ? f.readStringUntil('\n') : "";
         f.close();
         u.trim(); id.trim(); key.trim();
-        if (u.length() > 0) cloudUrl = u;
+        // A present-but-blank first line means "cloud disabled" on purpose.
+        if (hasUrlLine && normalizeCloudUrl(u)) cloudUrl = u;
         if (id.length() > 0) cloudDeviceId = id;
         if (key.length() > 0) cloudDeviceKey = key;
         // Mirror into NVS so config survives SD card removal
@@ -148,6 +240,7 @@ void loadCloudConfig() {
             nvs.putString("cloud_url", cloudUrl);
             nvs.putString("device_id", cloudDeviceId);
             nvs.putString("device_key", cloudDeviceKey);
+            nvs.putUChar("tls", cloudTlsMode);
             nvs.end();
         }
         Serial.println("[SD] Loaded /cloud.txt cloud config");
@@ -159,12 +252,12 @@ void loadCloudConfig() {
 // ---------------------------------------------------------------------------
 // GPIOs safe for sensors, LEDs, relay, or buzzer: output-capable, not flash
 // (6-11), not input-only (34-39), and not claimed by fixed SD SPI / I2C buses.
+// Explicit allow-list: GPIO 1 (UART TX / serial log), 20, 24 and 28-31 (do not
+// exist on the ESP32) are rejected even though they sit inside 0-33.
+const uint8_t ALLOWED_PINS[] = {0, 2, 3, 4, 12, 13, 14, 15, 16, 17, 25, 26, 27, 32, 33};
 bool pinAllowed(int p) {
-  if (p < 0 || p > 33) return false;
-  if (p >= 6 && p <= 11) return false;
-  const int reserved[] = {SD_CS, 18, 19, 23, 21, 22};
-  for (int r : reserved) if (p == r) return false;
-  return true;
+  for (uint8_t a : ALLOWED_PINS) if (p == a) return true;
+  return false;
 }
 
 // Parse "a,b,..." into out[0..parsed-1], requiring at least minCount and at most
@@ -252,12 +345,20 @@ void loadConfigFromNvs() {
                     numSensors, relayPin, relayActiveLow ? "active-LOW" : "active-HIGH", buzzerPin);
     }
   }
-  String u = nvs.getString("cloud_url", "");
+  // isKey(): an explicitly saved empty URL means "cloud disabled", so it must
+  // not fall back to the compiled-in default.
+  if (nvs.isKey("cloud_url")) {
+    String u = nvs.getString("cloud_url", "");
+    if (normalizeCloudUrl(u)) cloudUrl = u;
+  }
   String id = nvs.getString("device_id", "");
   String key = nvs.getString("device_key", "");
-  if (u.length() > 0) cloudUrl = u;
   if (id.length() > 0) cloudDeviceId = id;
   if (key.length() > 0) cloudDeviceKey = key;
+  cloudTlsMode = nvs.getUChar("tls", TLS_AUTO);
+  if (cloudTlsMode > TLS_INSECURE) cloudTlsMode = TLS_AUTO;
+  String pw = nvs.getString("admin_pw", "");
+  if (pw.length() >= 4) adminPassword = pw;
   nvs.end();
 }
 
@@ -358,7 +459,8 @@ String buildDeviceConfigJson() {
   j += "\"autoUpdate\":" + String(autoUpdate ? "true" : "false") + ",";
   j += "\"cloudUrl\":\"" + escapeJson(cloudUrl) + "\",";
   j += "\"deviceId\":\"" + escapeJson(cloudDeviceId) + "\",";
-  j += "\"hasDeviceKey\":" + String(cloudDeviceKey.length() > 0 ? "true" : "false");
+  j += "\"hasDeviceKey\":" + String(cloudDeviceKey.length() > 0 ? "true" : "false") + ",";
+  j += "\"tlsMode\":\"" + String(tlsModeName(cloudTlsMode)) + "\"";
   j += "}";
   return j;
 }
@@ -485,7 +587,11 @@ void syncRtcFromNtp() {
 // ---------------------------------------------------------------------------
 // SD Card Helpers
 // ---------------------------------------------------------------------------
+void saveSettingsNvs(); // defined below (needs Wi-Fi globals)
+
 void saveZoneNames() {
+    saveSettingsNvs();
+    if (!sdMounted) return;
     File f = SD.open("/names.txt", FILE_WRITE);
     if (f) {
         for (int i = 0; i < numSensors; i++) { f.println(zoneNames[i]); }
@@ -497,13 +603,17 @@ void loadZoneNames() {
     File f = SD.open("/names.txt");
     if (f) {
         for (int i = 0; i < numSensors; i++) {
-            if (f.available()) zoneNames[i] = f.readStringUntil('\n');
-            zoneNames[i].trim();
+            if (f.available()) {
+                String n = sanitizeName(f.readStringUntil('\n'));
+                if (n.length() > 0) zoneNames[i] = n;
+            }
         }
         f.close();
     }
 }
 void saveOffsets() {
+    saveSettingsNvs();
+    if (!sdMounted) return;
     File f = SD.open("/offsets.txt", FILE_WRITE);
     if (f) {
         for (int i = 0; i < numSensors; i++) { f.println(sensorOffsets[i], 2); }
@@ -529,6 +639,10 @@ String savedWifiSsid = "";
 String savedWifiPass = "";
 
 void saveWifi(String s, String p) {
+    savedWifiSsid = s;
+    savedWifiPass = p;
+    saveSettingsNvs();
+    if (!sdMounted) return;
     File f = SD.open("/wifi.txt", FILE_WRITE);
     if (f) { f.println(s); f.println(p); f.close(); }
 }
@@ -559,6 +673,8 @@ void loadTimezone() {
 }
 
 void saveLoggingInterval() {
+    saveSettingsNvs();
+    if (!sdMounted) return;
     File f = SD.open("/log_interval.txt", FILE_WRITE);
     if (f) { f.println(loggingIntervalSecs); f.close(); }
 }
@@ -570,11 +686,61 @@ void loadLoggingInterval() {
             String line = f.readStringUntil('\n');
             line.trim();
             loggingIntervalSecs = line.toInt();
-            if (loggingIntervalSecs < 1) loggingIntervalSecs = 30;
+            if (loggingIntervalSecs < 1 || loggingIntervalSecs > 3600) loggingIntervalSecs = 30;
             Serial.printf("[SD] Loaded logging interval: %ld seconds\n", loggingIntervalSecs);
         }
         f.close();
     }
+}
+
+// ---------------------------------------------------------------------------
+// NVS mirror of runtime settings — a unit with a dead/missing SD card keeps its
+// thresholds, zone names, calibration, router Wi-Fi, timezone & log interval.
+// ---------------------------------------------------------------------------
+void saveSettingsNvs() {
+    if (!nvs.begin("roomalert", false)) return;
+    nvs.putFloat("th_max", globalMaxTemp);
+    nvs.putFloat("th_min", globalMinTemp);
+    nvs.putBytes("offs", sensorOffsets, sizeof(sensorOffsets));
+    for (int i = 0; i < MAX_SENSORS; i++) {
+        char k[6];
+        snprintf(k, sizeof(k), "zn%d", i);
+        nvs.putString(k, zoneNames[i]);
+    }
+    nvs.putString("wifi_ssid", savedWifiSsid);
+    nvs.putString("wifi_pass", savedWifiPass);
+    nvs.putLong("tz", savedTzOffset);
+    nvs.putLong("log_int", loggingIntervalSecs);
+    nvs.end();
+}
+
+void loadSettingsNvs() {
+    if (!nvs.begin("roomalert", true)) return;
+    float mx = nvs.getFloat("th_max", globalMaxTemp);
+    float mn = nvs.getFloat("th_min", globalMinTemp);
+    if (mn < mx && mn >= -55.0f && mx <= 125.0f) { globalMaxTemp = mx; globalMinTemp = mn; }
+    if (nvs.getBytesLength("offs") == sizeof(sensorOffsets)) nvs.getBytes("offs", sensorOffsets, sizeof(sensorOffsets));
+    for (int i = 0; i < MAX_SENSORS; i++) {
+        char k[6];
+        snprintf(k, sizeof(k), "zn%d", i);
+        String n = sanitizeName(nvs.getString(k, ""));
+        if (n.length() > 0) zoneNames[i] = n;
+    }
+    savedWifiSsid = nvs.getString("wifi_ssid", "");
+    savedWifiPass = nvs.getString("wifi_pass", "");
+    savedTzOffset = nvs.getLong("tz", savedTzOffset);
+    long li = nvs.getLong("log_int", loggingIntervalSecs);
+    if (li >= 1 && li <= 3600) loggingIntervalSecs = li;
+    nvs.end();
+}
+
+// One-shot admin password recovery: drop /reset_password.txt on the SD card.
+void checkPasswordResetFile() {
+    if (!sdMounted || !SD.exists("/reset_password.txt")) return;
+    adminPassword = DEFAULT_ADMIN_PASSWORD;
+    if (nvs.begin("roomalert", false)) { nvs.remove("admin_pw"); nvs.end(); }
+    SD.remove("/reset_password.txt");
+    Serial.println("[AUTH] /reset_password.txt found - admin password reset to default");
 }
 
 // ---------------------------------------------------------------------------
@@ -583,7 +749,7 @@ void loadLoggingInterval() {
 
 // Helper: Basic Authentication Check
 bool isAuthorized(AsyncWebServerRequest *request) {
-  if (!request->authenticate("admin", "admin")) {
+  if (!request->authenticate("admin", adminPassword.c_str())) {
     request->requestAuthentication("Hub Admin Access");
     return false;
   }
@@ -592,10 +758,12 @@ bool isAuthorized(AsyncWebServerRequest *request) {
 
 void setupServer() {
   // 1. Serve the Main UI
+  // Served pre-gzipped (~70% smaller in flash and over the air).
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request) {
-    AsyncWebServerResponse *response = request->beginResponse_P(
-        200, "text/html", (const uint8_t *)dashboard_html,
-        sizeof(dashboard_html) - 1);
+    AsyncWebServerResponse *response = request->beginResponse(
+        200, "text/html", dashboard_html_gz, dashboard_html_gz_len);
+    response->addHeader("Content-Encoding", "gzip");
+    response->addHeader("Cache-Control", "no-cache");
     request->send(response);
   });
 
@@ -607,20 +775,31 @@ void setupServer() {
     unsigned long uptimeSecs = millis() / 1000;
 
     // Add SD status
-    uint64_t cardSize = SD.cardSize() / (1024 * 1024 * 1024); // GB
-    uint64_t usedSpace = SD.usedBytes() / (1024 * 1024);      // MB
-    uint64_t totalSpace = SD.totalBytes() / (1024 * 1024);    // MB
+    uint64_t cardSize = sdMounted ? SD.cardSize() / (1024 * 1024 * 1024) : 0; // GB
+    uint64_t usedSpace = sdMounted ? SD.usedBytes() / (1024 * 1024) : 0;      // MB
+    uint64_t totalSpace = sdMounted ? SD.totalBytes() / (1024 * 1024) : 0;    // MB
     int percentUsed = (totalSpace > 0) ? (usedSpace * 100) / totalSpace : 0;
+    bool staUp = WiFi.status() == WL_CONNECTED;
 
     String json = "{";
-    json += "\"deviceId\":\"" + cloudDeviceId + "\",";
+    json += "\"deviceId\":\"" + escapeJson(cloudDeviceId) + "\",";
     json += "\"mac\":\"" + WiFi.macAddress() + "\",";
     json += "\"fw\":\"" + String(FW_VERSION) + "\",";
     json += "\"model\":\"" + modelName() + "\",";
     json += "\"time\":\"" + String(cachedTime) + "\",";
     json += "\"uptime\":" + String(uptimeSecs) + ",";
     json += "\"sd\":{\"cap\":" + String((unsigned long)cardSize) +
-            ",\"used\":" + String(percentUsed) + "},";
+            ",\"used\":" + String(percentUsed) + ",\"mounted\":" + String(sdMounted ? "true" : "false") + "},";
+    json += "\"wifi\":{\"ssid\":\"" + escapeJson(savedWifiSsid) + "\",\"connected\":" + String(staUp ? "true" : "false") +
+            ",\"rssi\":" + String(staUp ? WiFi.RSSI() : 0) + ",\"apClients\":" + String(WiFi.softAPgetStationNum()) + "},";
+    unsigned long nowMs = millis();
+    json += "\"cloud\":{\"enabled\":" + String(cloudUrl.length() > 0 ? "true" : "false") +
+            ",\"lastCode\":" + String(lastCloudCode) +
+            ",\"lastAttemptAgo\":" + String(lastCloudAttemptAt ? (long)((nowMs - lastCloudAttemptAt) / 1000) : -1) +
+            ",\"lastOkAgo\":" + String(lastCloudOkAt ? (long)((nowMs - lastCloudOkAt) / 1000) : -1) +
+            ",\"verified\":" + String(lastCloudVerified ? "true" : "false") +
+            ",\"tlsMode\":\"" + String(tlsModeName(cloudTlsMode)) + "\"" +
+            ",\"ota\":\"" + escapeJson(lastOtaResult) + "\"},";
     json += "\"relay\":" + String(relayState ? "true" : "false") + ",";
     json += "\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\",";
     json += "\"thresholds\":{\"max\":" + String(globalMaxTemp) + ",\"min\":" + String(globalMinTemp) + "},";
@@ -636,7 +815,8 @@ void setupServer() {
     json += "\"ports\":[";
     for (int i = 0; i < numSensors; i++) {
       bool conn = (currentTemps[i] > -100.0);
-      json += "{\"id\":" + String(i + 1) + ",\"name\":\"" + zoneNames[i] + "\",\"temp\":" + String(conn ? currentTemps[i] : 0.0) + ",\"conn\":" + (conn ? "true" : "false") + "}";
+      json += "{\"id\":" + String(i + 1) + ",\"name\":\"" + escapeJson(zoneNames[i]) + "\",\"temp\":" + String(conn ? currentTemps[i] : 0.0) + ",\"conn\":" + (conn ? "true" : "false") +
+              ",\"pin\":" + String(sensorPins[i]) + "}";
       if (i < numSensors - 1)
         json += ",";
     }
@@ -664,7 +844,7 @@ void setupServer() {
     Serial.printf("[RELAY] pin %d = %s\n", (int)relayPin, pinVal == LOW ? "LOW" : "HIGH");
     setRelayOutput(relayState);
     String resp = "{\"status\":\"ok\",\"relay\":" +
-                  String(relayState ? "true" : "false") + "}";
+                  String(relayState ? "true" : "false") + ",\"available\":" + String(relayPin >= 0 ? "true" : "false") + "}";
     request->send(200, "application/json", resp);
   });
 
@@ -672,6 +852,10 @@ void setupServer() {
   server.on("/api/buzzer", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (!isAuthorized(request))
       return;
+    if (buzzerPin < 0) {
+      request->send(409, "application/json", "{\"status\":\"error\",\"msg\":\"no buzzer configured\"}");
+      return;
+    }
     setBuzzerOutput(true);
     buzzerOffTime = millis() + 500; // Turn off non-blocking in loop after 500ms
     request->send(200, "application/json", "{\"status\":\"ok\"}");
@@ -680,9 +864,16 @@ void setupServer() {
   // 3.6 Threshold Control
   server.on("/api/thresholds", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (!isAuthorized(request)) return;
-    if (request->hasParam("max")) globalMaxTemp = request->getParam("max")->value().toFloat();
-    if (request->hasParam("min")) globalMinTemp = request->getParam("min")->value().toFloat();
-    request->send(200, "application/json", "{\"status\":\"ok\"}");
+    float mx = request->hasParam("max") ? request->getParam("max")->value().toFloat() : globalMaxTemp;
+    float mn = request->hasParam("min") ? request->getParam("min")->value().toFloat() : globalMinTemp;
+    if (!(mn < mx) || mn < -55.0f || mx > 125.0f) {
+      request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"need -55 <= min < max <= 125\"}");
+      return;
+    }
+    globalMaxTemp = mx;
+    globalMinTemp = mn;
+    saveSettingsNvs(); // persist across reboots (was RAM-only before v1.3)
+    request->send(200, "application/json", "{\"status\":\"ok\",\"min\":" + String(mn, 2) + ",\"max\":" + String(mx, 2) + "}");
   });
 
   // 3.7 Zone Rename (saves to SD card)
@@ -690,12 +881,15 @@ void setupServer() {
     if (!isAuthorized(request)) return;
     if (request->hasParam("id") && request->hasParam("name")) {
         int idx = request->getParam("id")->value().toInt() - 1;
-        if (idx >= 0 && idx < numSensors) {
-            zoneNames[idx] = request->getParam("name")->value();
+        String n = sanitizeName(request->getParam("name")->value());
+        if (idx >= 0 && idx < numSensors && n.length() > 0) {
+            zoneNames[idx] = n;
             saveZoneNames();
+            request->send(200, "application/json", "{\"status\":\"ok\",\"name\":\"" + escapeJson(n) + "\"}");
+            return;
         }
     }
-    request->send(200, "application/json", "{\"status\":\"ok\"}");
+    request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"id and non-empty name required\"}");
   });
 
   // 3.8 Sensor Calibration Offset
@@ -703,12 +897,15 @@ void setupServer() {
     if (!isAuthorized(request)) return;
     if (request->hasParam("id") && request->hasParam("val")) {
         int idx = request->getParam("id")->value().toInt() - 1;
-        if (idx >= 0 && idx < numSensors) {
-            sensorOffsets[idx] = request->getParam("val")->value().toFloat();
+        float v = request->getParam("val")->value().toFloat();
+        if (idx >= 0 && idx < numSensors && v >= -20.0f && v <= 20.0f) {
+            sensorOffsets[idx] = v;
             saveOffsets();
+            request->send(200, "application/json", "{\"status\":\"ok\"}");
+            return;
         }
     }
-    request->send(200, "application/json", "{\"status\":\"ok\"}");
+    request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"id and offset (-20..20) required\"}");
   });
 
   // 3.85 Data Logging Interval Control (in seconds, saves to SD card)
@@ -807,13 +1004,12 @@ void setupServer() {
     saveDeviceConfig();
     request->send(200, "application/json",
                   "{\"status\":\"" + String(doReboot ? "rebooting" : "ok") + "\",\"config\":" + buildDeviceConfigJson() + "}");
-    if (doReboot) {
-      delay(500);
-      ESP.restart();
-    }
+    if (doReboot) scheduleReboot();
   });
 
-  // 3.86c Cloud Uplink Config: POST /api/cloud_config?url=...&device_id=...&device_key=...
+  // 3.86c Cloud Uplink Config:
+  //   POST /api/cloud_config?url=...&device_id=...&device_key=...&tls=auto|strict|insecure
+  // url="" disables uploads; device_key="" clears the key; omitted params are kept.
   server.on("/api/cloud_config", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (!isAuthorized(request)) return;
     auto getP = [&](const char *name, String &out) -> bool {
@@ -822,88 +1018,127 @@ void setupServer() {
       return false;
     };
     String val;
+    String newUrl = cloudUrl, newId = cloudDeviceId, newKey = cloudDeviceKey;
+    uint8_t newTls = cloudTlsMode;
     if (getP("url", val)) {
-      val.trim();
-      cloudUrl = val;
+      if (!normalizeCloudUrl(val)) {
+        request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"url must start with https:// (or http:// for a LAN server)\"}");
+        return;
+      }
+      newUrl = val;
     }
     if (getP("device_id", val)) {
       val.trim();
-      if (val.length() > 0) cloudDeviceId = val;
+      if (val.length() > 48) {
+        request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"device_id too long\"}");
+        return;
+      }
+      if (val.length() > 0) newId = val;
     }
     if (getP("device_key", val)) {
       val.trim();
-      cloudDeviceKey = val;
+      newKey = val;
     }
+    if (getP("tls", val)) {
+      val.trim();
+      if (val == "auto") newTls = TLS_AUTO;
+      else if (val == "strict") newTls = TLS_STRICT;
+      else if (val == "insecure") newTls = TLS_INSECURE;
+      else {
+        request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"tls must be auto, strict or insecure\"}");
+        return;
+      }
+    }
+    cloudUrl = newUrl;
+    cloudDeviceId = newId;
+    cloudDeviceKey = newKey;
+    cloudTlsMode = newTls;
     saveCloudConfig();
+    lastCloudCode = 0;
+    lastCloudOkAt = 0;
+    cloudUploadRequested = true; // push a reading right away so the result shows in /api/status
     request->send(200, "application/json",
                   "{\"status\":\"ok\",\"cloudUrl\":\"" + escapeJson(cloudUrl) +
                   "\",\"deviceId\":\"" + escapeJson(cloudDeviceId) +
-                  "\",\"hasDeviceKey\":" + String(cloudDeviceKey.length() > 0 ? "true" : "false") + "}");
+                  "\",\"hasDeviceKey\":" + String(cloudDeviceKey.length() > 0 ? "true" : "false") +
+                  ",\"tlsMode\":\"" + String(tlsModeName(cloudTlsMode)) + "\"}");
   });
 
   // 3.86d Hardware Probe Scanner: auto-detect DS18B20 temperature probes across safe GPIOs.
   // Helpful when flashing an existing deployed board whose exact pinout is unknown.
+  //   POST /api/pin_scan[?all=1] -> 202 {"status":"scanning"}   (starts a scan in loop())
+  //   GET  /api/pin_scan          -> {"status":"idle|scanning|ok","found":[{pin,count,temp}],"skipped":[..]}
+  // The configured relay & buzzer pins are skipped unless all=1, because the
+  // OneWire reset pulse would briefly energise an active-LOW relay.
   server.on("/api/pin_scan", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (!isAuthorized(request)) return;
-    const uint8_t candidates[] = {2, 4, 12, 13, 14, 15, 16, 17, 25, 26, 27, 32, 33};
-    String json = "{\"status\":\"ok\",\"found\":[";
-    bool first = true;
-    for (uint8_t pin : candidates) {
-      if (pin == relayPin && relayState) continue; // don't disturb an active relay
-      OneWire ow(pin);
-      if (ow.reset() == 1) {
-        DallasTemperature dt(&ow);
-        dt.begin();
-        int count = dt.getDeviceCount();
-        if (count > 0) {
-          dt.setWaitForConversion(true);
-          dt.requestTemperatures();
-          float t = dt.getTempCByIndex(0);
-          if (!first) json += ",";
-          first = false;
-          json += "{\"pin\":" + String(pin) + ",\"count\":" + String(count) + ",\"temp\":";
-          json += (t > -100.0 && t != 85.0) ? String(t, 2) : "null";
-          json += "}";
-        }
-      }
+    if (scanState != SCAN_PENDING && scanState != SCAN_RUNNING) {
+      scanIncludeOutputs = request->hasParam("all") && request->getParam("all")->value() == "1";
+      scanState = SCAN_PENDING;
     }
-    // Restore active OneWire buses and output pins
-    for (int i = 0; i < numSensors; i++) {
-      oneWire_bus[i].begin(sensorPins[i]);
-      sensors[i].begin();
-      sensors[i].setWaitForConversion(false);
-      sensors[i].requestTemperatures();
-      pinMode(ledPins[i], OUTPUT);
+    request->send(202, "application/json", "{\"status\":\"scanning\"}");
+  });
+  server.on("/api/pin_scan", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if (!isAuthorized(request)) return;
+    ScanState st = scanState;
+    if (st == SCAN_DONE) {
+      request->send(200, "application/json",
+                    "{\"status\":\"ok\",\"found\":" + scanResultJson + ",\"skipped\":" + scanSkippedJson +
+                    ",\"age\":" + String((millis() - scanFinishedAt) / 1000) + "}");
+    } else {
+      request->send(200, "application/json",
+                    String("{\"status\":\"") + (st == SCAN_IDLE ? "idle" : "scanning") + "\",\"found\":[]}");
     }
-    if (relayPin >= 0) { pinMode(relayPin, OUTPUT); setRelayOutput(relayState); }
-    if (buzzerPin >= 0) { pinMode(buzzerPin, OUTPUT); setBuzzerOutput(false); }
-    json += "]}";
-    request->send(200, "application/json", json);
   });
 
-  // 3.86e Hardware Pin Tester: pulse or blink a single safe GPIO for 1.5s to
-  // identify LEDs, relays, or buzzers on an undocumented board.
+  // 3.86e Hardware Pin Tester: pulse or blink a single safe GPIO (default 1.5s,
+  // max 5s) to identify LEDs, relays, or buzzers on an undocumented board.
+  // POST /api/pin_test?pin=<gpio>&mode=blink|high|low[&ms=1500]
   server.on("/api/pin_test", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (!isAuthorized(request)) return;
     if (!request->hasParam("pin")) {
       request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"pin required\"}");
       return;
     }
-    int p = request->getParam("pin")->value().toInt();
-    if (!pinAllowed(p)) {
+    String pinStr = request->getParam("pin")->value();
+    int p = pinStr.toInt();
+    if ((p == 0 && pinStr != "0") || !pinAllowed(p)) {
       request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"pin not allowed\"}");
       return;
     }
     String mode = request->hasParam("mode") ? request->getParam("mode")->value() : "blink";
-    pinMode(p, OUTPUT);
-    activeTestPin = (int8_t)p;
-    activeTestBlink = (mode == "blink");
-    activeTestHigh = (mode != "low");
-    activeTestEnd = millis() + 1500;
-    activeTestToggleAt = millis() + 250;
-    digitalWrite(p, activeTestHigh ? HIGH : LOW);
+    uint8_t m;
+    if (mode == "blink") m = 0;
+    else if (mode == "high") m = 1;
+    else if (mode == "low") m = 2;
+    else {
+      request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"mode must be blink, high or low\"}");
+      return;
+    }
+    long ms = request->hasParam("ms") ? request->getParam("ms")->value().toInt() : 1500;
+    if (ms < 200) ms = 200;
+    if (ms > 5000) ms = 5000;
+    pendingTestMode = m;
+    pendingTestMs = (uint16_t)ms;
+    pendingTestPin = (int8_t)p; // loop() picks this up within a few ms
     request->send(200, "application/json",
-                  "{\"status\":\"ok\",\"pin\":" + String(p) + ",\"mode\":\"" + escapeJson(mode) + "\"}");
+                  "{\"status\":\"ok\",\"pin\":" + String(p) + ",\"mode\":\"" + mode + "\",\"ms\":" + String(ms) + "}");
+  });
+
+  // 3.86f Local admin password (Basic Auth user stays "admin").
+  // POST /api/admin_password?password=<new>  (min 4 chars)
+  server.on("/api/admin_password", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!isAuthorized(request)) return;
+    String pw;
+    if (request->hasParam("password", true)) pw = request->getParam("password", true)->value();
+    else if (request->hasParam("password")) pw = request->getParam("password")->value();
+    if (pw.length() < 4 || pw.length() > 64) {
+      request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"password must be 4-64 characters\"}");
+      return;
+    }
+    adminPassword = pw;
+    if (nvs.begin("roomalert", false)) { nvs.putString("admin_pw", pw); nvs.end(); }
+    request->send(200, "application/json", "{\"status\":\"ok\"}");
   });
 
   // 3.87 Trigger a firmware update check now (device must have internet).
@@ -919,10 +1154,14 @@ void setupServer() {
     if (request->hasParam("ssid") && request->hasParam("pass")) {
         String s = request->getParam("ssid")->value();
         String p = request->getParam("pass")->value();
-        saveWifi(s, p);
+        s.trim();
+        if (s.length() > 32 || p.length() > 64) {
+            request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"ssid max 32, pass max 64 chars\"}");
+            return;
+        }
+        saveWifi(s, p); // empty ssid = forget router, AP-only
         request->send(200, "application/json", "{\"status\":\"ok\"}");
-        delay(500);
-        ESP.restart(); // Reboot to apply Wi-Fi settings
+        scheduleReboot(); // Reboot to apply Wi-Fi settings
     } else {
         request->send(400, "application/json", "{\"status\":\"error\"}");
     }
@@ -938,105 +1177,63 @@ void setupServer() {
   server.on("/api/sd/clear", HTTP_POST, [](AsyncWebServerRequest *request) {
     if (!isAuthorized(request))
       return;
-    SD.remove("/datalog.csv");
-    request->send(200, "application/json", "{\"status\":\"ok\"}");
+    if (sdMounted) SD.remove("/datalog.csv");
+    request->send(200, "application/json", String("{\"status\":\"") + (sdMounted ? "ok" : "no_sd") + "\"}");
   });
 
-  // 5.5 RTC Time Sync (JSON Body parses epoch)
+  // 5.5 RTC Time Sync — JSON body {"unixtime": <utc epoch>, "tz_offset": <seconds>}
+  // The body callback only buffers; the request callback (which always runs
+  // last, even for an empty body) parses and replies exactly once.
   server.on("/api/sync_time", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
-  }, NULL, [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
-    if (!isAuthorized(request)) return;
-    
-    // Accumulate body chunks
-    String* bodyPtr;
-    if (index == 0) {
-        bodyPtr = new String();
-        request->_tempObject = bodyPtr;
-    } else {
-        bodyPtr = (String*)request->_tempObject;
+    String body;
+    if (request->_tempObject != nullptr) {
+      String *bodyPtr = (String *)request->_tempObject;
+      body = *bodyPtr;
+      delete bodyPtr;
+      request->_tempObject = nullptr; // the request destructor free()s non-null _tempObject
     }
-    
-    if (bodyPtr != nullptr) {
-        for (size_t i = 0; i < len; i++) {
-            *bodyPtr += (char)data[i];
-        }
-    }
-    
-    // Process when all chunks are received
-    if (index + len == total) {
-        String body = (bodyPtr != nullptr) ? *bodyPtr : "";
-        if (bodyPtr != nullptr) {
-            delete bodyPtr;
-            request->_tempObject = nullptr;
-        }
-        
-        int idxT = body.indexOf("\"unixtime\":");
-        int idxO = body.indexOf("\"tz_offset\":");
-        
-        uint32_t epoch = 0;
-        long tz_offset = 0;
-        
-        if (idxT != -1) {
-            int start = idxT + 11;
-            while (start < body.length() && (body[start] == ' ' || body[start] == ':')) {
-                start++;
-            }
-            int end = start;
-            while (end < body.length() && isDigit(body[end])) {
-                end++;
-            }
-            epoch = body.substring(start, end).toInt();
-        }
-        
-        if (idxO != -1) {
-            int start = idxO + 12;
-            while (start < body.length() && (body[start] == ' ' || body[start] == ':')) {
-                start++;
-            }
-            int end = start;
-            if (end < body.length() && (body[end] == '-' || body[end] == '+')) {
-                end++;
-            }
-            while (end < body.length() && isDigit(body[end])) {
-                end++;
-            }
-            tz_offset = body.substring(start, end).toInt();
-        }
+    if (!isAuthorized(request)) return;
 
-        if (epoch > 0) {
-            savedTzOffset = tz_offset;
-            
-            // Save to SD card if possible
-            File f = SD.open("/timezone.txt", FILE_WRITE);
-            if (f) {
-                f.println(savedTzOffset);
-                f.close();
-                Serial.printf("[RTC] Saved timezone offset %ld to SD\n", savedTzOffset);
-            }
-            
-            // Set ESP32 internal clock to UTC epoch
-            struct timeval tv = { .tv_sec = (time_t)epoch, .tv_usec = 0 };
-            settimeofday(&tv, NULL);
-            ntpSynced = true; // treat manual sync same as NTP
-            
-            // Apply timezone config (set internal ESP32 clock to UTC)
-            configTime(0, 0, "pool.ntp.org", "time.nist.gov");
-            Serial.printf("[RTC] ESP32 internal clock set via API to UTC: %u (UTC), saved timezone offset: %ld seconds\n", epoch, savedTzOffset);
-            
-            // Adjust DS3231 RTC to UTC epoch
-            if (adjustAndVerify(DateTime(epoch))) {
-              rtcValid = true;
-              Serial.println("[RTC] DS3231 also synced to UTC time OK");
-            } else {
-              rtcValid = false;
-              Serial.println("[RTC] DS3231 write verification failed — using ESP32 clock only");
-            }
-            request->send(200, "application/json", "{\"status\":\"ok\"}");
-        } else {
-            request->send(400, "application/json", "{\"status\":\"error\"}");
-        }
+    auto readNumber = [&](const char *key, bool allowSign) -> long {
+      int idx = body.indexOf(key);
+      if (idx < 0) return LONG_MIN;
+      int start = idx + strlen(key);
+      while (start < (int)body.length() && (body[start] == ' ' || body[start] == ':')) start++;
+      int end = start;
+      if (allowSign && end < (int)body.length() && (body[end] == '-' || body[end] == '+')) end++;
+      while (end < (int)body.length() && isDigit(body[end])) end++;
+      return body.substring(start, end).toInt();
+    };
+    long epochL = readNumber("\"unixtime\"", false);
+    long tz = readNumber("\"tz_offset\"", true);
+    // Reject anything before 2024-01-01 (1704067200) — a garbage or missing clock.
+    if (epochL == LONG_MIN || epochL < 1704067200L) {
+      request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"unixtime required\"}");
+      return;
     }
+    uint32_t epoch = (uint32_t)epochL;
+    savedTzOffset = (tz == LONG_MIN || tz < -14 * 3600L || tz > 14 * 3600L) ? 0 : tz;
+    if (sdMounted) {
+      File f = SD.open("/timezone.txt", FILE_WRITE);
+      if (f) { f.println(savedTzOffset); f.close(); }
+    }
+    saveSettingsNvs();
+
+    // Set ESP32 internal clock to UTC epoch
+    struct timeval tv = { .tv_sec = (time_t)epoch, .tv_usec = 0 };
+    settimeofday(&tv, NULL);
+    ntpSynced = true; // treat manual sync same as NTP
+    Serial.printf("[RTC] Clock set via API to UTC %u, tz offset %ld s\n", epoch, savedTzOffset);
+
+    // Adjust DS3231 RTC to UTC epoch
+    rtcValid = adjustAndVerify(DateTime(epoch));
+    request->send(200, "application/json", String("{\"status\":\"ok\",\"rtc\":") + (rtcValid ? "true" : "false") + "}");
+  }, NULL, [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+    if (total > 512) return; // ignore oversized bodies (handled as missing unixtime)
+    if (index == 0 && request->_tempObject == nullptr) request->_tempObject = new String();
+    String *bodyPtr = (String *)request->_tempObject;
+    if (bodyPtr == nullptr) return;
+    for (size_t i = 0; i < len; i++) *bodyPtr += (char)data[i];
   });
 
   // 6. SD Download — Dynamically prepend header row with current zone names
@@ -1109,8 +1306,7 @@ void setupServer() {
     if (!isAuthorized(request))
       return;
     request->send(200, "application/json", "{\"status\":\"rebooting\"}");
-    delay(500); // yield briefly to allow network packet to send
-    ESP.restart();
+    scheduleReboot(); // loop() restarts once the reply has been flushed
   });
 
   // 8. OTA Firmware Update — upload a compiled .bin and reflash over Wi-Fi.
@@ -1120,35 +1316,41 @@ void setupServer() {
       [](AsyncWebServerRequest *request) {
         if (!isAuthorized(request))
           return;
-        bool ok = !Update.hasError();
+        bool ok = !Update.hasError() && Update.isFinished();
         AsyncWebServerResponse *response = request->beginResponse(
-            200, "application/json",
-            ok ? "{\"status\":\"ok\"}" : "{\"status\":\"error\"}");
+            ok ? 200 : 500, "application/json",
+            ok ? "{\"status\":\"ok\"}" : "{\"status\":\"error\",\"msg\":\"update failed - see serial log\"}");
         response->addHeader("Connection", "close");
         request->send(response);
-        if (ok) {
-          delay(500); // let the response flush before we reboot
-          ESP.restart();
-        }
+        if (ok) scheduleReboot(1000);
       },
       // Upload handler: receives the .bin in chunks and streams it to flash.
       [](AsyncWebServerRequest *request, String filename, size_t index,
          uint8_t *data, size_t len, bool final) {
-        if (!request->authenticate("admin", "admin"))
+        if (!request->authenticate("admin", adminPassword.c_str()))
           return; // reject unauthenticated uploads before touching flash
         if (index == 0) {
           Serial.printf("[OTA] Starting update: %s\n", filename.c_str());
+          if (Update.isRunning()) Update.abort();
+          // Reject anything that isn't an ESP32 app image (magic byte 0xE9).
+          if (len == 0 || data[0] != 0xE9) {
+            Serial.println("[OTA] Not an ESP32 firmware image - rejected");
+            return;
+          }
           if (!Update.begin(UPDATE_SIZE_UNKNOWN))
             Update.printError(Serial);
         }
+        if (!Update.isRunning()) return;
         if (Update.write(data, len) != len)
           Update.printError(Serial);
         if (final) {
-          if (Update.end(true))
-            Serial.printf("[OTA] Success: %u bytes. Rebooting.\n",
-                          index + len);
-          else
+          if (Update.end(true)) {
+            Serial.printf("[OTA] Success: %u bytes. Rebooting.\n", index + len);
+            lastOtaResult = "local upload ok";
+          } else {
             Update.printError(Serial);
+            lastOtaResult = "local upload failed";
+          }
         }
       });
 
@@ -1165,9 +1367,76 @@ void setupServer() {
 }
 
 // ---------------------------------------------------------------------------
+// HTTPS trust store
+// ---------------------------------------------------------------------------
+// Default 1.3 MB app partition: a compact set of the roots Render, Cloudflare,
+// GitHub and AWS chain to (~11 KB, firmware/cloud_ca.h). Any larger app
+// partition (e.g. PartitionScheme=min_spiffs, recommended): the full Mozilla
+// CA bundle that ships inside the ESP32 core (~69 KB). Build with
+// -DRA_FORCE_COMPACT_CA to force the compact set on any partition.
+#if defined(ARDUINO_PARTITION_default) || defined(ARDUINO_PARTITION_defaultffat) || defined(RA_FORCE_COMPACT_CA)
+#define RA_USE_COMPACT_CA 1
+#include "cloud_ca.h"
+#else
+#define RA_USE_COMPACT_CA 0
+extern const uint8_t x509_crt_bundle_start[] asm("_binary_x509_crt_bundle_start");
+extern const uint8_t x509_crt_bundle_end[] asm("_binary_x509_crt_bundle_end");
+#endif
+
+void configureTls(WiFiClientSecure &client, bool verify) {
+  if (!verify) {
+    client.setInsecure();
+    return;
+  }
+#if RA_USE_COMPACT_CA
+  client.setCACert(RA_ROOT_CAS);
+#else
+  client.setCACertBundle(x509_crt_bundle_start, x509_crt_bundle_end - x509_crt_bundle_start);
+#endif
+}
+
+// mbedTLS X.509 errors live in -0x2000..-0x2FFF (e.g. CERT_VERIFY_FAILED = -0x2700).
+bool isCertError(WiFiClientSecure &client) {
+  char buf[8];
+  int e = client.lastError(buf, sizeof(buf));
+  return e <= -0x2000 && e > -0x3000;
+}
+
+// One HTTP(S) request to the cloud. GET when body == nullptr. Sets certError
+// when a verified connection failed because the chain wasn't trusted.
+int cloudRequest(const String &url, const String *body, bool verify, bool &certError, String *response = nullptr) {
+  certError = false;
+  HTTPClient http;
+  http.setConnectTimeout(8000);
+  http.setTimeout(10000);
+  WiFiClientSecure secure;
+  WiFiClient plain;
+  bool https = url.startsWith("https://");
+  if (https) {
+    configureTls(secure, verify);
+    secure.setHandshakeTimeout(15);
+    if (!http.begin(secure, url)) return HTTPC_ERROR_CONNECTION_REFUSED;
+  } else {
+    if (!http.begin(plain, url)) return HTTPC_ERROR_CONNECTION_REFUSED;
+  }
+  if (cloudDeviceKey.length() > 0) http.addHeader("X-Device-Key", cloudDeviceKey);
+  int code;
+  if (body != nullptr) {
+    http.addHeader("Content-Type", "application/json");
+    code = http.POST(*body);
+  } else {
+    code = http.GET();
+  }
+  if (code > 0 && response != nullptr) *response = http.getString();
+  if (code < 0 && https && verify) certError = isCertError(secure);
+  http.end();
+  return code;
+}
+
+// ---------------------------------------------------------------------------
 // Cloud Upload
 // ---------------------------------------------------------------------------
-// Build the telemetry payload and POST it to the Worker. Disconnected ports
+// Build the telemetry payload and POST it to the cloud. Disconnected ports
 // report temp:null/conn:false so the cloud mirrors exactly numSensors ports.
 void uploadToCloud() {
   if (cloudUrl.length() == 0) return;        // cloud disabled
@@ -1178,13 +1447,15 @@ void uploadToCloud() {
   if (getBestTimeUTC(yr, mo, dy, hr, mi, sc)) {
     sprintf(isoTime, "%04d-%02d-%02dT%02d:%02d:%02dZ", yr, mo, dy, hr, mi, sc);
   } else {
-    strcpy(isoTime, "1970-01-01T00:00:00Z");
+    strcpy(isoTime, "1970-01-01T00:00:00Z"); // server substitutes its own receive time
   }
 
   String payload = "{\"deviceId\":\"" + escapeJson(cloudDeviceId) + "\",\"mac\":\"" + WiFi.macAddress() +
                    "\",\"fw\":\"" + String(FW_VERSION) + "\",\"model\":\"" + modelName() +
                    "\",\"relay\":" + String(relayState ? "true" : "false") +
                    ",\"uptime\":" + String(millis() / 1000) +
+                   ",\"rssi\":" + String(WiFi.RSSI()) +
+                   ",\"ip\":\"" + WiFi.localIP().toString() + "\"" +
                    ",\"thresholds\":{\"min\":" + String(globalMinTemp, 2) + ",\"max\":" + String(globalMaxTemp, 2) + "}" +
                    ",\"timestamp\":\"";
   payload += isoTime;
@@ -1200,33 +1471,35 @@ void uploadToCloud() {
   }
   payload += "]}";
 
-  String targetUrl = cloudUrl;
-  while (targetUrl.endsWith("/")) targetUrl.remove(targetUrl.length() - 1);
-  if (!targetUrl.endsWith("/api/telemetry")) targetUrl += "/api/telemetry";
-
-  WiFiClientSecure client;
-  client.setInsecure(); // skip cert pinning; payload is authenticated via X-Device-Key
-  HTTPClient http;
-  if (http.begin(client, targetUrl)) {
-    http.addHeader("Content-Type", "application/json");
-    if (cloudDeviceKey.length() > 0) {
-      http.addHeader("X-Device-Key", cloudDeviceKey);
-    }
-    int code = http.POST(payload);
-    Serial.printf("[CLOUD] POST %s -> %d\n", targetUrl.c_str(), code);
-    http.end();
-  } else {
-    Serial.println("[CLOUD] begin() failed");
+  String targetUrl = cloudUrl + "/api/telemetry";
+  bool https = targetUrl.startsWith("https://");
+  bool verify = https && cloudTlsMode != TLS_INSECURE;
+  bool certError = false;
+  int code = cloudRequest(targetUrl, &payload, verify, certError);
+  bool verified = verify && code > 0;
+  if (code < 0 && certError && cloudTlsMode == TLS_AUTO) {
+    // Keep telemetry flowing (it is authenticated by X-Device-Key), but flag it.
+    Serial.println("[CLOUD] Certificate not trusted - retrying unverified (tls=auto). OTA stays blocked.");
+    code = cloudRequest(targetUrl, &payload, false, certError);
+    verified = false;
   }
+  lastCloudCode = code;
+  lastCloudAttemptAt = millis();
+  lastCloudVerified = verified;
+  if (code >= 200 && code < 300) lastCloudOkAt = lastCloudAttemptAt;
+  Serial.printf("[CLOUD] POST %s -> %d (%s)\n", targetUrl.c_str(), code,
+                https ? (verified ? "TLS verified" : "TLS unverified") : "plain HTTP");
 }
 
 // ---------------------------------------------------------------------------
 // Remote (pull) OTA — the device asks the cloud for the latest firmware and
-// flashes itself. Needs Wi-Fi with internet (STA mode) and CLOUD_URL set.
+// flashes itself. Needs Wi-Fi with internet (STA mode) and a cloud URL.
 //   GET <cloudUrl>/api/firmware/latest?deviceId=..&model=..&fw=..&mac=..
-//   -> { "version": "1.2.0", "url": "https://.../fw.bin", "md5": "<32 hex>" }
-// Updates only when `version` is NEWER than FW_VERSION, `url` is https, and
-// `md5` is present (the flash is rejected if the image does not match it).
+//   -> { "version": "1.3.0", "url": "https://.../fw.bin", "md5": "<32 hex>" }
+// Updates only when `version` is NEWER than FW_VERSION, `url` is https, `md5`
+// is present (the flash is rejected if the image does not match it) AND both
+// the manifest and the binary came over a VERIFIED TLS connection — unless the
+// operator explicitly chose tls=insecure.
 // ---------------------------------------------------------------------------
 #define UPDATE_CHECK_INTERVAL_MS (6UL * 3600UL * 1000UL) // every 6 h (+ once ~30 s after boot)
 
@@ -1266,19 +1539,35 @@ int compareVersions(String a, String b) {
   return 0;
 }
 
-bool applyRemoteUpdate(const String &url, const String &md5) {
-  Serial.printf("[OTA] Downloading %s\n", url.c_str());
+bool isHex32(const String &s) {
+  if (s.length() != 32) return false;
+  for (size_t i = 0; i < s.length(); i++) if (!isxdigit((unsigned char)s[i])) return false;
+  return true;
+}
+
+bool applyRemoteUpdate(const String &url, const String &md5, bool verify) {
+  Serial.printf("[OTA] Downloading %s (%s)\n", url.c_str(), verify ? "TLS verified" : "TLS unverified");
   WiFiClientSecure client;
-  client.setInsecure();
+  configureTls(client, verify);
+  client.setHandshakeTimeout(15);
   HTTPClient http;
   http.setFollowRedirects(HTTPC_FORCE_FOLLOW_REDIRECTS); // GitHub/R2 links redirect
+  http.setConnectTimeout(10000);
   http.setTimeout(20000);
-  if (!http.begin(client, url)) { Serial.println("[OTA] begin() failed"); return false; }
+  if (!http.begin(client, url)) { lastOtaResult = "download begin failed"; return false; }
   int code = http.GET();
-  if (code != 200) { Serial.printf("[OTA] Download HTTP %d\n", code); http.end(); return false; }
+  if (code != 200) {
+    Serial.printf("[OTA] Download HTTP %d\n", code);
+    lastOtaResult = (code < 0 && verify && isCertError(client)) ? "download TLS not trusted" : "download HTTP " + String(code);
+    http.end();
+    return false;
+  }
   int total = http.getSize(); // -1 if chunked/unknown
   if (!Update.begin(total > 0 ? (size_t)total : UPDATE_SIZE_UNKNOWN)) {
-    Update.printError(Serial); http.end(); return false;
+    Update.printError(Serial);
+    lastOtaResult = "image too large for OTA partition";
+    http.end();
+    return false;
   }
   Update.setMD5(md5.c_str()); // end() fails if the image doesn't match
   size_t written = Update.writeStream(*http.getStreamPtr());
@@ -1286,51 +1575,56 @@ bool applyRemoteUpdate(const String &url, const String &md5) {
   if (total > 0 && written != (size_t)total) {
     Serial.printf("[OTA] Short download: %u of %d bytes\n", (unsigned)written, total);
     Update.abort();
+    lastOtaResult = "short download";
     return false;
   }
   if (!Update.end() || !Update.isFinished()) {
     Update.printError(Serial);
+    lastOtaResult = "md5/image verification failed";
     return false;
   }
   Serial.printf("[OTA] Remote update OK (%u bytes). Rebooting.\n", (unsigned)written);
-  delay(500);
-  ESP.restart();
+  lastOtaResult = "updated - rebooting";
+  scheduleReboot(500);
   return true;
 }
 
 void checkForUpdate() {
-  if (cloudUrl.length() == 0 || WiFi.status() != WL_CONNECTED) return;
-  String base = cloudUrl;
-  while (base.endsWith("/")) base.remove(base.length() - 1);
-  String q = base + "/api/firmware/latest?deviceId=" + cloudDeviceId + "&model=" + modelName() +
-             "&fw=" + String(FW_VERSION) + "&mac=" + WiFi.macAddress();
-  WiFiClientSecure client;
-  client.setInsecure();
-  HTTPClient http;
-  http.setTimeout(10000);
-  if (!http.begin(client, q)) return;
-  if (cloudDeviceKey.length() > 0) {
-    http.addHeader("X-Device-Key", cloudDeviceKey);
+  if (cloudUrl.length() == 0) { lastOtaResult = "cloud disabled"; return; }
+  if (WiFi.status() != WL_CONNECTED) { lastOtaResult = "no internet (router not connected)"; return; }
+  String q = cloudUrl + "/api/firmware/latest?deviceId=" + urlEncode(cloudDeviceId) + "&model=" + urlEncode(modelName()) +
+             "&fw=" + String(FW_VERSION) + "&mac=" + urlEncode(WiFi.macAddress());
+  bool verify = cloudTlsMode != TLS_INSECURE;
+  if (verify && !q.startsWith("https://")) {
+    Serial.println("[OTA] Skipping update check: plain-http cloud URL (set tls=insecure to allow)");
+    lastOtaResult = "skipped: cloud URL is not https";
+    return;
   }
-  int code = http.GET();
-  String body = (code == 200) ? http.getString() : "";
-  http.end();
-  if (code != 200) { Serial.printf("[OTA] Update check HTTP %d\n", code); return; }
+  String body;
+  bool certError = false;
+  int code = cloudRequest(q, nullptr, verify, certError, &body);
+  if (code != 200) {
+    Serial.printf("[OTA] Update check HTTP %d%s\n", code, certError ? " (certificate not trusted)" : "");
+    lastOtaResult = certError ? "check blocked: certificate not trusted" : (code == 404 ? "no release published" : "check HTTP " + String(code));
+    return;
+  }
 
   String version = jsonField(body, "version");
   String url = jsonField(body, "url");
   String md5 = jsonField(body, "md5");
-  if (version.length() == 0 || url.length() == 0) { Serial.println("[OTA] No update info"); return; }
+  if (version.length() == 0 || url.length() == 0) { Serial.println("[OTA] No update info"); lastOtaResult = "no update info"; return; }
   if (compareVersions(version, FW_VERSION) <= 0) {
     Serial.printf("[OTA] Up to date (running %s, latest %s)\n", FW_VERSION, version.c_str());
+    lastOtaResult = "up to date (" + version + ")";
     return;
   }
-  if (!url.startsWith("https://") || md5.length() != 32) {
-    Serial.println("[OTA] Refusing update: need https url and 32-char md5");
+  if (!url.startsWith("https://") || !isHex32(md5)) {
+    Serial.println("[OTA] Refusing update: need https url and 32-char hex md5");
+    lastOtaResult = "refused: need https url + md5";
     return;
   }
   Serial.printf("[OTA] New firmware %s available (running %s)\n", version.c_str(), FW_VERSION);
-  applyRemoteUpdate(url, md5);
+  applyRemoteUpdate(url, md5, verify);
 }
 
 // ---------------------------------------------------------------------------
@@ -1345,6 +1639,7 @@ void setup() {
   //    immediately (even if no SD card is inserted).
   cloudDeviceId = defaultDeviceId(); // MAC-derived; NVS or /cloud.txt may override
   loadConfigFromNvs();
+  loadSettingsNvs(); // thresholds, names, offsets, Wi-Fi, timezone (works without SD)
 
   // Initialize relay + buzzer early so the relay starts OFF ASAP.
   if (relayPin >= 0) {
@@ -1409,6 +1704,8 @@ void setup() {
     loadCloudConfig(); // Restore cloud configuration from SD
     loadTimezone();    // Restore timezone offset from SD
     loadLoggingInterval(); // Restore logging interval from SD
+    checkPasswordResetFile();
+    saveSettingsNvs();     // mirror SD-provided settings so they survive card removal
     configTime(0, 0, "pool.ntp.org", "time.nist.gov"); // Apply 0 offset for UTC timezone
   }
 
@@ -1438,9 +1735,12 @@ void setup() {
     digitalWrite(ledPins[i], LOW);
   }
 
-  // 3. Setup WiFi Mode (AP + Station fallback logic)
+  // 3. Setup WiFi Mode (AP + Station fallback logic). If the router is down at
+  //    boot (typical after a power cut), loop() keeps retrying in the background.
+  WiFi.persistent(false);
   if (savedWifiSsid.length() > 0) {
       WiFi.mode(WIFI_AP_STA);
+      WiFi.setAutoReconnect(true);
       WiFi.begin(savedWifiSsid.c_str(), savedWifiPass.c_str());
       unsigned long startM = millis();
       Serial.print("Connecting to router: ");
@@ -1456,7 +1756,8 @@ void setup() {
           // Sync the DS3231 from NTP now that we have internet
           syncRtcFromNtp();
       } else {
-          Serial.println("Router Connection Failed. Falling back to AP Mode only.");
+          Serial.println("Router Connection Failed. AP-only for now; will retry in the background.");
+          WiFi.disconnect(false);
           WiFi.mode(WIFI_AP);
       }
   } else {
@@ -1484,18 +1785,185 @@ void setup() {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Loop helpers
+// ---------------------------------------------------------------------------
+bool pinIsLed(int p) {
+  for (int i = 0; i < numSensors; i++) if (ledPins[i] == p) return true;
+  return false;
+}
+int sensorIndexForPin(int p) {
+  for (int i = 0; i < numSensors; i++) if (sensorPins[i] == p) return i;
+  return -1;
+}
+
+// Put a pin back into its configured role (or high-impedance if it has none) —
+// after a pin test or probe scan. Unknown pins return to INPUT rather than
+// LOW so an undocumented active-LOW relay isn't left energised.
+void restorePinRole(int p) {
+  if (p < 0) return;
+  if (p == relayPin) { pinMode(p, OUTPUT); setRelayOutput(relayState); return; }
+  if (p == buzzerPin) { pinMode(p, OUTPUT); setBuzzerOutput(buzzerOffTime > 0); return; }
+  if (pinIsLed(p)) { pinMode(p, OUTPUT); digitalWrite(p, LOW); return; } // LED loop repaints it
+  int si = sensorIndexForPin(p);
+  if (si >= 0) {
+    oneWire_bus[si].begin(sensorPins[si]);
+    sensors[si].begin();
+    sensors[si].setWaitForConversion(false);
+    sensors[si].requestTemperatures();
+    return;
+  }
+  pinMode(p, INPUT);
+}
+
+void servicePinTest() {
+  int8_t req = pendingTestPin;
+  if (req >= 0) {
+    pendingTestPin = -1;
+    if (activeTestPin >= 0 && activeTestPin != req) restorePinRole(activeTestPin); // end previous test cleanly
+    activeTestPin = req;
+    activeTestBlink = (pendingTestMode == 0);
+    activeTestHigh = (pendingTestMode != 2);
+    activeTestEnd = millis() + pendingTestMs;
+    activeTestToggleAt = millis() + 250;
+    pinMode(activeTestPin, OUTPUT);
+    digitalWrite(activeTestPin, activeTestHigh ? HIGH : LOW);
+    Serial.printf("[PINTEST] GPIO %d mode=%u for %u ms\n", activeTestPin, pendingTestMode, pendingTestMs);
+  }
+  if (activeTestPin < 0) return;
+  if ((long)(millis() - activeTestEnd) >= 0) {
+    int8_t p = activeTestPin;
+    activeTestPin = -1;
+    restorePinRole(p);
+  } else if (activeTestBlink && (long)(millis() - activeTestToggleAt) >= 0) {
+    activeTestHigh = !activeTestHigh;
+    digitalWrite(activeTestPin, activeTestHigh ? HIGH : LOW);
+    activeTestToggleAt = millis() + 250;
+  }
+}
+
+void runPinScan() {
+  static const uint8_t candidates[] = {2, 4, 12, 13, 14, 15, 16, 17, 25, 26, 27, 32, 33};
+  scanState = SCAN_RUNNING;
+  if (activeTestPin >= 0) { int8_t p = activeTestPin; activeTestPin = -1; restorePinRole(p); }
+  Serial.println("[SCAN] Probing candidate GPIOs for DS18B20 probes...");
+  String found = "[", skipped = "[";
+  bool firstFound = true, firstSkip = true;
+  for (uint8_t pin : candidates) {
+    bool isOutput = (pin == relayPin || pin == buzzerPin);
+    if (isOutput && !scanIncludeOutputs) {
+      if (!firstSkip) skipped += ",";
+      firstSkip = false;
+      skipped += String(pin);
+      continue;
+    }
+    OneWire ow(pin);
+    if (ow.reset() == 1) {
+      DallasTemperature dt(&ow);
+      dt.begin();
+      int count = dt.getDeviceCount();
+      if (count > 0) {
+        dt.setWaitForConversion(true);
+        dt.requestTemperatures();
+        float t = dt.getTempCByIndex(0);
+        if (!firstFound) found += ",";
+        firstFound = false;
+        found += "{\"pin\":" + String(pin) + ",\"count\":" + String(count) + ",\"temp\":";
+        found += (t > -100.0 && t != 85.0) ? String(t, 2) : "null";
+        found += ",\"configured\":" + String(sensorIndexForPin(pin) >= 0 ? "true" : "false") + "}";
+        Serial.printf("[SCAN]   GPIO %u: %d probe(s), %.2f C\n", pin, count, t);
+      }
+    }
+    restorePinRole(pin);
+  }
+  scanResultJson = found + "]";
+  scanSkippedJson = skipped + "]";
+  // Re-assert every configured output in case a shared line was disturbed.
+  for (int i = 0; i < numSensors; i++) restorePinRole(sensorPins[i]);
+  if (relayPin >= 0) restorePinRole(relayPin);
+  if (buzzerPin >= 0) restorePinRole(buzzerPin);
+  scanFinishedAt = millis();
+  scanState = SCAN_DONE;
+  Serial.println("[SCAN] Done.");
+}
+
+// Background router reconnect. A STA connection attempt makes the radio hop
+// channels, which knocks phones off the SoftAP, so retries only happen while
+// nobody is connected to the AP (or every 10 minutes regardless).
+void serviceWifi() {
+  static bool attempting = false;
+  static unsigned long attemptStart = 0;
+  static unsigned long nextRetry = 60000UL;
+  static unsigned long lastForced = 0;
+  static bool wasConnected = false;
+  if (savedWifiSsid.length() == 0) return;
+  bool connected = WiFi.status() == WL_CONNECTED;
+  if (connected) {
+    if (!wasConnected) {
+      Serial.printf("[WIFI] Router link up: %s\n", WiFi.localIP().toString().c_str());
+      if (!ntpSynced) syncRtcFromNtp();
+      cloudUploadRequested = true;
+    }
+    wasConnected = true;
+    attempting = false;
+    return;
+  }
+  wasConnected = false;
+  unsigned long now = millis();
+  if (attempting) {
+    if (now - attemptStart > 15000UL) {
+      Serial.println("[WIFI] Router still unreachable - back to AP-only");
+      WiFi.disconnect(false);
+      WiFi.mode(WIFI_AP);
+      attempting = false;
+      nextRetry = now + 120000UL;
+    }
+    return;
+  }
+  if ((long)(now - nextRetry) < 0) return;
+  bool apIdle = WiFi.softAPgetStationNum() == 0;
+  bool forced = now - lastForced > 600000UL;
+  if (!apIdle && !forced) { nextRetry = now + 30000UL; return; }
+  if (forced) lastForced = now;
+  // If the STA interface is already up (link dropped after a connection) the
+  // driver's auto-reconnect is already trying; give it time before forcing.
+  if (WiFi.getMode() == WIFI_AP_STA) { attempting = true; attemptStart = now; return; }
+  Serial.printf("[WIFI] Retrying router '%s'...\n", savedWifiSsid.c_str());
+  WiFi.mode(WIFI_AP_STA);
+  WiFi.begin(savedWifiSsid.c_str(), savedWifiPass.c_str());
+  attempting = true;
+  attemptStart = now;
+}
+
 void loop() {
   static unsigned long lastUpdate = 0;
   static unsigned long lastLog = 0;
   static unsigned long lastCloud = 0;
 
+  if (rebootAt != 0 && (long)(millis() - rebootAt) >= 0) {
+    Serial.println("[SYS] Scheduled reboot");
+    delay(50);
+    ESP.restart();
+  }
+
+  if (scanState == SCAN_PENDING) runPinScan();
+
   // Update Sensors every 2 seconds (Non-blocking & Hot-swappable)
   if (millis() - lastUpdate > 2000) {
     Serial.println("\n--- [Sensor Telemetry] ---");
     for (int i = 0; i < numSensors; i++) {
+      if (sensorPins[i] == activeTestPin) continue; // bus is being pulsed by the pin tester
       // 1. Read the conversion requested 2 seconds ago
       float t = sensors[i].getTempCByIndex(0);
-      currentTemps[i] = (t == DEVICE_DISCONNECTED_C) ? -127.0 : (t + sensorOffsets[i]);
+      if (t == DEVICE_DISCONNECTED_C) {
+        currentTemps[i] = -127.0;
+      } else if (t == 85.0f && currentTemps[i] < 80.0) {
+        // 85.000 C is the DS18B20 power-on reset value (conversion not done /
+        // brown-out), not a real reading. Keep the previous value instead of
+        // raising a false high-temperature alarm.
+      } else {
+        currentTemps[i] = t + sensorOffsets[i];
+      }
 
       // 2. Scan and print bus device count and temperature
       int devCount = sensors[i].getDeviceCount();
@@ -1533,20 +2001,7 @@ void loop() {
   }
 
   // Handle non-blocking pin test pulse (/api/pin_test)
-  if (activeTestPin >= 0) {
-    if (millis() >= activeTestEnd) {
-      if (activeTestPin == relayPin) {
-        setRelayOutput(relayState);
-      } else {
-        digitalWrite(activeTestPin, LOW);
-      }
-      activeTestPin = -1;
-    } else if (activeTestBlink && millis() >= activeTestToggleAt) {
-      activeTestHigh = !activeTestHigh;
-      digitalWrite(activeTestPin, activeTestHigh ? HIGH : LOW);
-      activeTestToggleAt = millis() + 250;
-    }
-  }
+  servicePinTest();
 
   // Update LED indicators (non-blocking, 500ms blink for out of bounds)
   if (millis() - lastBlink > 500) {
@@ -1572,7 +2027,7 @@ void loop() {
 
   // Log to SD every loggingIntervalSecs seconds
   if (millis() - lastLog > (unsigned long)(loggingIntervalSecs * 1000)) {
-    File dataFile = SD.open("/datalog.csv", FILE_APPEND);
+    File dataFile = sdMounted ? SD.open("/datalog.csv", FILE_APPEND) : File();
     if (dataFile) {
       // Write date + time (use cached validated values)
       dataFile.print(cachedDate);
@@ -1592,9 +2047,15 @@ void loop() {
     lastLog = millis();
   }
 
-  // Push telemetry to the cloud receiver on its own interval (no-op if
-  // CLOUD_URL is empty or we're not connected to a router).
-  if (millis() - lastCloud > CLOUD_UPLOAD_INTERVAL_MS) {
+  serviceWifi();
+
+  // Push telemetry to the cloud on its own interval (no-op if the cloud URL
+  // is empty or we're not connected to a router). A freshly provisioned
+  // uplink pushes once right away (after the first sensor read) so the
+  // technician sees the result in /api/status.
+  if (millis() - lastCloud > CLOUD_UPLOAD_INTERVAL_MS ||
+      (cloudUploadRequested && millis() > 5000UL)) {
+    cloudUploadRequested = false;
     uploadToCloud();
     lastCloud = millis();
   }
@@ -1610,4 +2071,3 @@ void loop() {
     checkForUpdate();
   }
 }
-
