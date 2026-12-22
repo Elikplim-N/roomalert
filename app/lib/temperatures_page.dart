@@ -89,8 +89,8 @@ class _Summary extends StatelessWidget {
     final range = limits
         ? 'Limits are ${limitsText(gw)}.'
         : gw.isCloudMode && !gw.isCloudAdmin
-            ? 'Your administrator has not set temperature limits.'
-            : 'Set the lowest and highest temperature you allow${gw.isCloudMode ? ' on the website' : ' in Settings'} to be warned.';
+            ? 'Ask your administrator to set the lowest and highest temperature allowed.'
+            : 'Set the lowest and highest temperature you allow${gw.isCloudMode ? ' at the device, under Settings, Limits,' : ' in Settings'} to be warned.';
     if (out.length > 1) return (title: '${out.length} probes are outside the limits', text: range, alarm: true);
     if (out.length == 1) {
       return (title: '${out[0].name} is too ${gw.isHot(out[0].temp) ? 'hot' : 'cold'}', text: range, alarm: true);

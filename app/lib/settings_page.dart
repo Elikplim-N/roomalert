@@ -124,7 +124,7 @@ class SettingsPage extends StatelessWidget {
         ]),
         const Padding(
           padding: EdgeInsets.only(top: 8),
-          child: Text('Names, Wi-Fi and wiring are set while standing next to the device. Limits and users are set on the website.',
+          child: Text('Names, limits, Wi-Fi and wiring are set while standing next to the device. People are added on the website.',
               style: small),
         ),
       ],
