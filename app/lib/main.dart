@@ -910,9 +910,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text('Global Alarm & Buzzer Rules', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
+                    Text('Temperature Limits', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold)),
                     SizedBox(height: 2),
-                    Text('Configure temperature thresholds and trigger audio indicators.', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+                    Text('Set the lowest and highest temperature allowed for every probe on this board.', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
                   ],
                 ),
               ),
@@ -989,7 +989,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
           const SizedBox(height: 12),
           Text(
-            'Buzzer sounds automatically if any online probe breaches these boundaries (Min: ${gateway.alarmMin.toStringAsFixed(1)}°C, Max: ${gateway.alarmMax.toStringAsFixed(1)}°C).',
+            'If a probe goes below ${gateway.alarmMin.toStringAsFixed(1)}°C or above ${gateway.alarmMax.toStringAsFixed(1)}°C, its light on the board flashes. The buzzer does not sound.',
             style: const TextStyle(fontSize: 11, fontStyle: FontStyle.italic, color: Color(0xFF94A3B8)),
           ),
         ],
