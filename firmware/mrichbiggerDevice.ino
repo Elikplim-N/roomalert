@@ -110,7 +110,12 @@ void setBuzzerOutput(bool on) {
 // stays fully local. Leave cloudUrl empty to disable cloud uploads entirely.
 #define CLOUD_URL "https://roomalert-receiver.elikplim-iot.workers.dev"
 #define CLOUD_UPLOAD_INTERVAL_MS 60000UL   // how often to push (default 60s)
-#define FW_VERSION "1.3.1"
+#define FW_VERSION "1.3.2"
+// Heat: 160 MHz is plenty here. Do not go to 80 MHz without checking probes on
+// real boards: OneWire must sample within 15 us and already waits 13 us, so the
+// slower clock's call overhead can cause false "disconnected" readings.
+#define CPU_MHZ 160
+#define LOOP_PAUSE_MS 10 // lets the CPU idle between passes instead of spinning
 
 String cloudUrl = CLOUD_URL;
 // Unique id for this unit in the cloud DB. Defaults to "roomAlert-<last 3 MAC
@@ -1697,6 +1702,7 @@ void checkForUpdate() {
 // Core Loops
 // ---------------------------------------------------------------------------
 void setup() {
+  setCpuFrequencyMhz(CPU_MHZ); // before Wi-Fi starts: this re-locks the PLL
   Serial.begin(115200);
   delay(2000); // CRITICAL: Let power rails and capacitors charge up
   Serial.println("\n--- [System Booting] ---");
@@ -2136,4 +2142,6 @@ void loop() {
     lastUpdateCheck = millis();
     checkForUpdate();
   }
+
+  delay(LOOP_PAUSE_MS);
 }

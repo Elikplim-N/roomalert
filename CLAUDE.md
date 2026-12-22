@@ -12,7 +12,7 @@ This repository is the complete **RoomAlert** multi-company temperature monitori
 
 | Path | Stack | Role | Detailed Guide |
 |---|---|---|---|
-| `firmware/` | ESP32 / Arduino C++ (`v1.3.1`) | Unified single-binary firmware for all board sizes (1–6 probes). All pins (probes, LEDs, relay, relay polarity, buzzer) are runtime-configurable, stored in NVS + SD, with GPIO probe scanning, pin testing, and pull-OTA. | [`firmware/AGENTS.md`](firmware/AGENTS.md) |
+| `firmware/` | ESP32 / Arduino C++ (`v1.3.2`) | Unified single-binary firmware for all board sizes (1–6 probes). All pins (probes, LEDs, relay, relay polarity, buzzer) are runtime-configurable, stored in NVS + SD, with GPIO probe scanning, pin testing, and pull-OTA. | [`firmware/AGENTS.md`](firmware/AGENTS.md) |
 | `server/` | Node.js 22 + Express + TypeScript + PostgreSQL (Render) / `node:sqlite` (local) | **Primary cloud backend & Web Portal.** Multi-company tenant isolation, JWT auth, per-device secret keys (`X-Device-Key`), telemetry storage, threshold alerts, and OTA `.bin` firmware hosting (stored in DB `BYTEA` so Render restarts never lose files). | [`server/AGENTS.md`](server/AGENTS.md) |
 | `app/` | Flutter / Dart | Cross-platform technician & monitoring app (**T-Sense**). Supports **Direct LAN/AP** mode (live telemetry + manual pin mapping, presets, auto-scan probes, pin tester, cloud uplink provisioning) AND **Render Cloud** mode. | [`app/AGENTS.md`](app/AGENTS.md) |
 | `cloud/` | Cloudflare Worker + D1 | Legacy single-tenant telemetry receiver (kept intact for backward compatibility). | [`cloud/AGENTS.md`](cloud/AGENTS.md) |
@@ -22,7 +22,7 @@ This repository is the complete **RoomAlert** multi-company temperature monitori
 
 ## Field Workflow (Flashing Unknown Deployed Boards)
 
-1. Flash the unified `firmware/mrichbiggerDevice.ino` (`v1.3.1`) to any ESP32 board (2W/4W/5W/6W/custom).
+1. Flash the unified `firmware/mrichbiggerDevice.ino` (`v1.3.2`) to any ESP32 board (2W/4W/5W/6W/custom).
    Use the `min_spiffs` partition scheme when flashing over USB (see [`firmware/AGENTS.md`](firmware/AGENTS.md)).
 2. Join the device's Wi-Fi (`RoomAlert` / `12345678`) or use its LAN IP. Open the **T-Sense** app and choose **Connect to it over Wi-Fi**, or open `http://192.168.4.1` in a browser. The first visit to **Settings** asks you to create the settings PIN.
 3. In **Settings > Wiring**:
@@ -60,6 +60,14 @@ mkdir -p /tmp/ra_build/mrichbiggerDevice && \
 
 ---
 
+## What Changed in v1.3.2
+
+- **Runs cooler:** the main loop now pauses 10 ms per pass instead of spinning, and the processor runs at 160 MHz instead of 240 MHz. Nothing else changes: the page, relay, lights and uploads stay on all the time.
+- **No deep sleep, on purpose:** it would drop the device's Wi-Fi and page, the relay and the warning lights between readings. 80 MHz was rejected because of DS18B20 read timing (see the note at `CPU_MHZ`).
+- The always-on RoomAlert Wi-Fi is now the largest remaining heat source in software. Turning it off while the router link is up is possible but changes how people connect on site.
+
+---
+
 ## What Changed in v1.3.1
 
 - **Device page and app redesigned** around the same two places: **Temperatures** and **Settings** (plus **Alerts** with an account). The top line says what is wrong in words. Shared look: `firmware/dashboard.html` CSS variables and `app/lib/ui.dart`.
@@ -84,7 +92,7 @@ mkdir -p /tmp/ra_build/mrichbiggerDevice && \
 
 ## Recommended Next Steps for Claude Code
 
-- [ ] **Test v1.3.1 firmware on real hardware** before publishing it as an OTA release. It has only been compiled, not run on a board.
+- [ ] **Test v1.3.2 firmware on real hardware** before publishing it as an OTA release. It has only been compiled, not run on a board.
 - [ ] **Signed OTA images** (TLS verification and MD5 are in place; signing would also protect against a compromised server).
 - [ ] **Alert notifications** by email/WhatsApp/SMS when an `alerts` row is created.
 - [ ] **Remote command queue** (toggle relay or trigger OTA from the portal on the next device heartbeat).

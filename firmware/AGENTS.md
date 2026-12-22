@@ -1,6 +1,6 @@
 # RoomAlert ESP32 Firmware (`firmware/`) — Agent Guide
 
-Unified ESP32 (Arduino C++) firmware (`v1.3.1`) for **all** RoomAlert hardware variants (2W, 4W, 5W, 6W, and custom-wired deployed boards).
+Unified ESP32 (Arduino C++) firmware (`v1.3.2`) for **all** RoomAlert hardware variants (2W, 4W, 5W, 6W, and custom-wired deployed boards).
 
 ## Key Capabilities (`mrichbiggerDevice.ino`)
 - **Full Runtime Pin Configuration (NVS + SD):**
