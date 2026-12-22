@@ -79,6 +79,15 @@ unsigned long scanFinishedAt = 0;
 #define DEFAULT_ADMIN_PASSWORD "admin"
 String adminPassword = DEFAULT_ADMIN_PASSWORD;
 
+// Settings PIN (4-8 digits, NVS "set_pin"). Once set, the password above only
+// lets someone look at readings; everything that changes the device also needs
+// this PIN in an X-Settings-Pin header. Empty = not chosen yet, no second check.
+String settingsPin = "";
+#define PIN_MAX_TRIES 5
+#define PIN_LOCKOUT_MS 60000UL
+uint8_t pinFailures = 0;
+unsigned long pinLockedAt = 0; // 0 = not locked out
+
 int relayOnLevel()  { return relayActiveLow ? LOW : HIGH; }
 int relayOffLevel() { return relayActiveLow ? HIGH : LOW; }
 
@@ -101,7 +110,7 @@ void setBuzzerOutput(bool on) {
 // stays fully local. Leave cloudUrl empty to disable cloud uploads entirely.
 #define CLOUD_URL "https://roomalert-receiver.elikplim-iot.workers.dev"
 #define CLOUD_UPLOAD_INTERVAL_MS 60000UL   // how often to push (default 60s)
-#define FW_VERSION "1.3.0"
+#define FW_VERSION "1.3.1"
 
 String cloudUrl = CLOUD_URL;
 // Unique id for this unit in the cloud DB. Defaults to "roomAlert-<last 3 MAC
@@ -359,6 +368,7 @@ void loadConfigFromNvs() {
   if (cloudTlsMode > TLS_INSECURE) cloudTlsMode = TLS_AUTO;
   String pw = nvs.getString("admin_pw", "");
   if (pw.length() >= 4) adminPassword = pw;
+  settingsPin = nvs.getString("set_pin", "");
   nvs.end();
 }
 
@@ -738,9 +748,10 @@ void loadSettingsNvs() {
 void checkPasswordResetFile() {
     if (!sdMounted || !SD.exists("/reset_password.txt")) return;
     adminPassword = DEFAULT_ADMIN_PASSWORD;
-    if (nvs.begin("roomalert", false)) { nvs.remove("admin_pw"); nvs.end(); }
+    settingsPin = "";
+    if (nvs.begin("roomalert", false)) { nvs.remove("admin_pw"); nvs.remove("set_pin"); nvs.end(); }
     SD.remove("/reset_password.txt");
-    Serial.println("[AUTH] /reset_password.txt found - admin password reset to default");
+    Serial.println("[AUTH] /reset_password.txt found - password reset to default, settings PIN removed");
 }
 
 // ---------------------------------------------------------------------------
@@ -754,6 +765,38 @@ bool isAuthorized(AsyncWebServerRequest *request) {
     return false;
   }
   return true;
+}
+
+bool settingsPinMatches(AsyncWebServerRequest *request) {
+  if (settingsPin.length() == 0) return true;
+  return request->hasHeader("X-Settings-Pin") &&
+         request->getHeader("X-Settings-Pin")->value() == settingsPin;
+}
+
+// For every request that changes something: the password plus the settings PIN.
+// Five wrong PINs block further tries for a minute. Always replies when false.
+bool canChange(AsyncWebServerRequest *request) {
+  if (!isAuthorized(request)) return false;
+  if (settingsPin.length() == 0) return true;
+  if (!request->hasHeader("X-Settings-Pin")) {
+    request->send(403, "application/json", "{\"status\":\"error\",\"code\":\"pin\",\"msg\":\"Enter the settings PIN first.\"}");
+    return false;
+  }
+  if (pinLockedAt != 0 && millis() - pinLockedAt < PIN_LOCKOUT_MS) {
+    request->send(429, "application/json", "{\"status\":\"error\",\"code\":\"pin\",\"msg\":\"Too many wrong PINs. Wait a minute and try again.\"}");
+    return false;
+  }
+  pinLockedAt = 0;
+  if (settingsPinMatches(request)) {
+    pinFailures = 0;
+    return true;
+  }
+  if (++pinFailures >= PIN_MAX_TRIES) {
+    pinFailures = 0;
+    pinLockedAt = millis() | 1; // never 0
+  }
+  request->send(403, "application/json", "{\"status\":\"error\",\"code\":\"pin\",\"msg\":\"That PIN is not right.\"}");
+  return false;
 }
 
 void setupServer() {
@@ -800,6 +843,7 @@ void setupServer() {
             ",\"verified\":" + String(lastCloudVerified ? "true" : "false") +
             ",\"tlsMode\":\"" + String(tlsModeName(cloudTlsMode)) + "\"" +
             ",\"ota\":\"" + escapeJson(lastOtaResult) + "\"},";
+    json += "\"pinSet\":" + String(settingsPin.length() > 0 ? "true" : "false") + ",";
     json += "\"relay\":" + String(relayState ? "true" : "false") + ",";
     json += "\"ip\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : WiFi.softAPIP().toString()) + "\",";
     json += "\"thresholds\":{\"max\":" + String(globalMaxTemp) + ",\"min\":" + String(globalMinTemp) + "},";
@@ -827,7 +871,7 @@ void setupServer() {
   // 3. Relay Control (reads ?state=1 or ?state=0)
   server.on("/api/relay", HTTP_POST, [](AsyncWebServerRequest *request) {
     Serial.println("[RELAY] Endpoint hit");
-    if (!isAuthorized(request)) {
+    if (!canChange(request)) {
       Serial.println("[RELAY] AUTH FAILED");
       return;
     }
@@ -850,7 +894,7 @@ void setupServer() {
 
   // 3.5 Buzzer Test
   server.on("/api/buzzer", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request))
+    if (!canChange(request))
       return;
     if (buzzerPin < 0) {
       request->send(409, "application/json", "{\"status\":\"error\",\"msg\":\"no buzzer configured\"}");
@@ -863,7 +907,7 @@ void setupServer() {
 
   // 3.6 Threshold Control
   server.on("/api/thresholds", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     float mx = request->hasParam("max") ? request->getParam("max")->value().toFloat() : globalMaxTemp;
     float mn = request->hasParam("min") ? request->getParam("min")->value().toFloat() : globalMinTemp;
     if (!(mn < mx) || mn < -55.0f || mx > 125.0f) {
@@ -878,7 +922,7 @@ void setupServer() {
 
   // 3.7 Zone Rename (saves to SD card)
   server.on("/api/rename", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     if (request->hasParam("id") && request->hasParam("name")) {
         int idx = request->getParam("id")->value().toInt() - 1;
         String n = sanitizeName(request->getParam("name")->value());
@@ -894,7 +938,7 @@ void setupServer() {
 
   // 3.8 Sensor Calibration Offset
   server.on("/api/offset", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     if (request->hasParam("id") && request->hasParam("val")) {
         int idx = request->getParam("id")->value().toInt() - 1;
         float v = request->getParam("val")->value().toFloat();
@@ -910,7 +954,7 @@ void setupServer() {
 
   // 3.85 Data Logging Interval Control (in seconds, saves to SD card)
   server.on("/api/log_interval", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     if (request->hasParam("val")) {
         long val = request->getParam("val")->value().toInt();
         if (val >= 1 && val <= 3600) {
@@ -933,7 +977,7 @@ void setupServer() {
   // POST /api/device_config?sensors=2&sensor_pins=13,14&led_pins=2,15&relay_pin=33&relay_active_low=1&buzzer_pin=32
   // Saves to ESP32 NVS + /device.txt and reboots to apply (unless reboot=0).
   server.on("/api/device_config", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     auto getP = [&](const char *name, String &out) -> bool {
       if (request->hasParam(name, true)) { out = request->getParam(name, true)->value(); return true; }
       if (request->hasParam(name))       { out = request->getParam(name)->value();       return true; }
@@ -1011,7 +1055,7 @@ void setupServer() {
   //   POST /api/cloud_config?url=...&device_id=...&device_key=...&tls=auto|strict|insecure
   // url="" disables uploads; device_key="" clears the key; omitted params are kept.
   server.on("/api/cloud_config", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     auto getP = [&](const char *name, String &out) -> bool {
       if (request->hasParam(name, true)) { out = request->getParam(name, true)->value(); return true; }
       if (request->hasParam(name))       { out = request->getParam(name)->value();       return true; }
@@ -1071,7 +1115,7 @@ void setupServer() {
   // The configured relay & buzzer pins are skipped unless all=1, because the
   // OneWire reset pulse would briefly energise an active-LOW relay.
   server.on("/api/pin_scan", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     if (scanState != SCAN_PENDING && scanState != SCAN_RUNNING) {
       scanIncludeOutputs = request->hasParam("all") && request->getParam("all")->value() == "1";
       scanState = SCAN_PENDING;
@@ -1079,7 +1123,7 @@ void setupServer() {
     request->send(202, "application/json", "{\"status\":\"scanning\"}");
   });
   server.on("/api/pin_scan", HTTP_GET, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     ScanState st = scanState;
     if (st == SCAN_DONE) {
       request->send(200, "application/json",
@@ -1095,7 +1139,7 @@ void setupServer() {
   // max 5s) to identify LEDs, relays, or buzzers on an undocumented board.
   // POST /api/pin_test?pin=<gpio>&mode=blink|high|low[&ms=1500]
   server.on("/api/pin_test", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     if (!request->hasParam("pin")) {
       request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"pin required\"}");
       return;
@@ -1128,7 +1172,7 @@ void setupServer() {
   // 3.86f Local admin password (Basic Auth user stays "admin").
   // POST /api/admin_password?password=<new>  (min 4 chars)
   server.on("/api/admin_password", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     String pw;
     if (request->hasParam("password", true)) pw = request->getParam("password", true)->value();
     else if (request->hasParam("password")) pw = request->getParam("password")->value();
@@ -1141,16 +1185,35 @@ void setupServer() {
     request->send(200, "application/json", "{\"status\":\"ok\"}");
   });
 
+  // 3.86g Settings PIN. POST /api/unlock checks the X-Settings-Pin header;
+  // POST /api/settings_pin?pin=<4-8 digits> sets it (needs the current one, if any).
+  server.on("/api/unlock", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (canChange(request)) request->send(200, "application/json", "{\"status\":\"ok\"}");
+  });
+  server.on("/api/settings_pin", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if (!canChange(request)) return;
+    String pin = request->hasParam("pin") ? request->getParam("pin")->value() : "";
+    bool ok = pin.length() >= 4 && pin.length() <= 8;
+    for (size_t i = 0; ok && i < pin.length(); i++) ok = isDigit(pin[i]);
+    if (!ok) {
+      request->send(400, "application/json", "{\"status\":\"error\",\"msg\":\"The PIN must be 4 to 8 digits.\"}");
+      return;
+    }
+    settingsPin = pin;
+    if (nvs.begin("roomalert", false)) { nvs.putString("set_pin", pin); nvs.end(); }
+    request->send(200, "application/json", "{\"status\":\"ok\"}");
+  });
+
   // 3.87 Trigger a firmware update check now (device must have internet).
   server.on("/api/check_update", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     updateCheckRequested = true;
     request->send(200, "application/json", "{\"status\":\"checking\"}");
   });
 
   // 3.9 WiFi Config
   server.on("/api/wifi", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request)) return;
+    if (!canChange(request)) return;
     if (request->hasParam("ssid") && request->hasParam("pass")) {
         String s = request->getParam("ssid")->value();
         String p = request->getParam("pass")->value();
@@ -1175,7 +1238,7 @@ void setupServer() {
 
   // 5. SD Clear
   server.on("/api/sd/clear", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request))
+    if (!canChange(request))
       return;
     if (sdMounted) SD.remove("/datalog.csv");
     request->send(200, "application/json", String("{\"status\":\"") + (sdMounted ? "ok" : "no_sd") + "\"}");
@@ -1192,7 +1255,10 @@ void setupServer() {
       delete bodyPtr;
       request->_tempObject = nullptr; // the request destructor free()s non-null _tempObject
     }
-    if (!isAuthorized(request)) return;
+    // Anyone signed in may set a clock that has no time yet; correcting a clock
+    // that is already running changes the records, so it needs the PIN.
+    bool clockUnset = !rtcValid && !ntpSynced;
+    if (clockUnset ? !isAuthorized(request) : !canChange(request)) return;
 
     auto readNumber = [&](const char *key, bool allowSign) -> long {
       int idx = body.indexOf(key);
@@ -1303,7 +1369,7 @@ void setupServer() {
 
   // 7. Reboot
   server.on("/api/reboot", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if (!isAuthorized(request))
+    if (!canChange(request))
       return;
     request->send(200, "application/json", "{\"status\":\"rebooting\"}");
     scheduleReboot(); // loop() restarts once the reply has been flushed
@@ -1314,7 +1380,7 @@ void setupServer() {
   server.on(
       "/api/ota", HTTP_POST,
       [](AsyncWebServerRequest *request) {
-        if (!isAuthorized(request))
+        if (!canChange(request))
           return;
         bool ok = !Update.hasError() && Update.isFinished();
         AsyncWebServerResponse *response = request->beginResponse(
@@ -1327,8 +1393,8 @@ void setupServer() {
       // Upload handler: receives the .bin in chunks and streams it to flash.
       [](AsyncWebServerRequest *request, String filename, size_t index,
          uint8_t *data, size_t len, bool final) {
-        if (!request->authenticate("admin", adminPassword.c_str()))
-          return; // reject unauthenticated uploads before touching flash
+        if (!request->authenticate("admin", adminPassword.c_str()) || !settingsPinMatches(request))
+          return; // reject uploads without password and PIN before touching flash
         if (index == 0) {
           Serial.printf("[OTA] Starting update: %s\n", filename.c_str());
           if (Update.isRunning()) Update.abort();

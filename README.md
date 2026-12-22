@@ -4,7 +4,7 @@ Complete end-to-end temperature monitoring system built for deploying and managi
 
 ## Monorepo Layout
 
-- **[`firmware/`](firmware/)** — Unified ESP32 Arduino firmware (`v1.2.0`) supporting 1–6 DS18B20 probes, runtime-configurable pins (probes, LEDs, relay + polarity, buzzer) persisted in NVS + SD, GPIO probe auto-scanner, pin tester, local dashboard, and pull-OTA updates.
+- **[`firmware/`](firmware/)** — Unified ESP32 Arduino firmware (`v1.3.1`) supporting 1–6 DS18B20 probes, runtime-configurable pins (probes, LEDs, relay + polarity, buzzer) persisted in NVS + SD, GPIO probe auto-scanner, pin tester, local dashboard, and pull-OTA updates.
 - **[`server/`](server/)** — Multi-tenant Node.js + TypeScript + PostgreSQL cloud backend & Web Portal ready for **Render** (`render.yaml`): company isolation, user roles, per-device API keys, live telemetry, threshold alerts, and OTA `.bin` hosting.
 - **[`app/`](app/)** — Cross-platform Flutter app (**T-Sense**) for on-site hardware pin configuration & provisioning over local Wi-Fi and remote monitoring via Render Cloud.
 - **[`cloud/`](cloud/)** — Legacy Cloudflare Worker + D1 receiver.

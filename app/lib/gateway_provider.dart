@@ -43,12 +43,12 @@ String friendlyNetworkError(Object e, {required bool cloud}) {
   if (e is TimeoutException) {
     return cloud
         ? 'The server did not answer in time. It may be waking up; try again in a minute.'
-        : 'The board did not answer. Check that this phone is on the RoomAlert Wi-Fi (or the same network) and the IP is right.';
+        : 'The device did not answer. Check that this phone is on the RoomAlert Wi-Fi (or the same network) and the IP is right.';
   }
-  if (e is FormatException) return 'Unexpected reply. Is this address really a RoomAlert ${cloud ? 'server' : 'board'}?';
+  if (e is FormatException) return 'Unexpected reply. Is this address really a RoomAlert ${cloud ? 'server' : 'device'}?';
   return cloud
-      ? 'Could not reach the server. Check the URL and your internet connection.'
-      : 'Could not reach the board. Join its Wi-Fi (RoomAlert) or check the IP address.';
+      ? 'Could not reach the server. Check the address and your internet connection.'
+      : 'Could not reach the device. Join its Wi-Fi (RoomAlert) or check the IP address.';
 }
 
 /// Detected probe pins win: any LED on one of them is moved to a free GPIO and
@@ -208,15 +208,15 @@ class UplinkStatus {
   bool get ok => enabled && attempted && lastCode >= 200 && lastCode < 300;
 
   String get message {
-    if (!enabled) return 'Not set up. This board is not sending data to the cloud.';
+    if (!enabled) return 'This device is not sending readings to the website.';
     if (!attempted) return 'Saved. Waiting for the first upload...';
-    if (ok) return 'Working. Last upload ${lastOkAgoSecs ?? 0}s ago.';
+    if (ok) return 'Linked. Last reading sent ${lastOkAgoSecs ?? 0} seconds ago.';
     if (lastCode == 401 || lastCode == 403) {
-      return 'The server rejected the Device ID or key. Create a new key in the web portal and paste it here.';
+      return 'The website did not accept this device. Check the device ID and secret key.';
     }
-    if (lastCode == 404) return 'Server found, but not a RoomAlert server. Check the URL.';
-    if (lastCode > 0) return 'The server answered with an error (HTTP $lastCode). The board will keep trying.';
-    return 'The board cannot reach the server. Check its router Wi-Fi and the URL.';
+    if (lastCode == 404) return 'Server found, but not a RoomAlert server. Check the address.';
+    if (lastCode > 0) return 'The server answered with an error (HTTP $lastCode). The device will keep trying.';
+    return 'The device cannot reach the server. Check its Wi-Fi and the address.';
   }
 }
 
@@ -266,14 +266,14 @@ class CloudAlert {
 
   String get title => switch (type) {
         'offline' => '$deviceName stopped reporting',
-        'high' => '$zoneName too hot',
-        'low' => '$zoneName too cold',
+        'high' => '$zoneName was too hot',
+        'low' => '$zoneName was too cold',
         _ => zoneName,
       };
 
   String get detail => type == 'offline'
       ? 'No data for more than ${limit.toInt()} minutes'
-      : '$deviceName: ${temp?.toStringAsFixed(1) ?? '--'}°C (limit ${limit.toStringAsFixed(1)}°C)';
+      : '${temp?.toStringAsFixed(1) ?? '--'}°C at $deviceName, limit ${limit.toStringAsFixed(1)}°C';
 }
 
 class CloudDeviceSummary {
@@ -375,6 +375,9 @@ class GatewayProvider extends ChangeNotifier {
 
   // C++ Hardware Telemetry Fields
   bool _relayState = false;
+  bool? _pinSet;
+  String _settingsPin = ''; // kept in memory only
+  DateTime _settingsTouchedAt = DateTime.now();
   int _uptimeSecs = 0;
   int _sdCap = 0;
   int _sdUsed = 0;
@@ -483,6 +486,11 @@ class GatewayProvider extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// Leaves a direct device session for the account that is still signed in.
+  void returnToCloud() {
+    if (_cloudToken.isNotEmpty) _enterCloudSession();
+  }
+
   void _enterCloudSession() {
     _session = SessionKind.cloud;
     _sessionNotice = null;
@@ -500,6 +508,8 @@ class GatewayProvider extends ChangeNotifier {
     _fwVersion = '';
     _modelName = '';
     _uplink = null;
+    _pinSet = null;
+    _settingsPin = '';
   }
 
   Future<void> _refreshCloudProfile() async {
@@ -560,7 +570,7 @@ class GatewayProvider extends ChangeNotifier {
   Future<String?> connectTechnician(String ip, String password) async {
     final host = ip.trim().replaceAll(RegExp(r'^https?://|/+$'), '');
     if (!RegExp(r'^[A-Za-z0-9.-]+(:\d+)?$').hasMatch(host)) {
-      return 'Enter the board\'s IP address, e.g. 192.168.4.1';
+      return 'Enter the device\'s IP address, e.g. 192.168.4.1';
     }
     final pass = password.isEmpty ? 'admin' : password;
     try {
@@ -568,8 +578,8 @@ class GatewayProvider extends ChangeNotifier {
         Uri.parse('http://$host/api/status'),
         headers: {'Authorization': 'Basic ${base64Encode(utf8.encode('admin:$pass'))}'},
       ).timeout(const Duration(seconds: 6));
-      if (res.statusCode == 401) return 'Wrong board password. The factory default is "admin".';
-      if (res.statusCode != 200) return 'The board answered with an error (HTTP ${res.statusCode}).';
+      if (res.statusCode == 401) return 'Wrong device password. The factory default is "admin".';
+      if (res.statusCode != 200) return 'The device answered with an error (HTTP ${res.statusCode}).';
       if ((json.decode(res.body) as Map)['ports'] is! List) throw const FormatException();
     } catch (e) {
       return friendlyNetworkError(e, cloud: false);
@@ -607,6 +617,43 @@ class GatewayProvider extends ChangeNotifier {
   List<TelemetrySnapshot> get history => _history;
   int get selectedPort => _selectedPort;
   String? get lastError => _lastError;
+
+  // --- Settings PIN (firmware 1.3.1+; the device itself enforces it) --------
+
+  static const _autoLock = Duration(minutes: 5);
+
+  /// Null until the first reading, and on older firmware, which has no PIN.
+  bool? get pinSet => _pinSet;
+  bool get settingsLocked => _pinSet != null && _settingsPin.isEmpty;
+  bool get canLockSettings => _settingsPin.isNotEmpty;
+
+  /// Call on activity in Settings, so they do not lock while being used.
+  void touchSettings() => _settingsTouchedAt = DateTime.now();
+
+  void lockSettings() {
+    _settingsPin = '';
+    notifyListeners();
+  }
+
+  Future<String?> unlockSettings(String pin) async {
+    _settingsPin = pin;
+    final err = await _command('/api/unlock');
+    if (err != null) _settingsPin = '';
+    touchSettings();
+    notifyListeners();
+    return err;
+  }
+
+  Future<String?> saveSettingsPin(String pin) async {
+    final err = await _command('/api/settings_pin', query: {'pin': pin});
+    if (err == null) {
+      _settingsPin = pin;
+      _pinSet = true;
+      touchSettings();
+      notifyListeners();
+    }
+    return err;
+  }
 
   List<SensorPort> get ports => _current?.ports ?? const [];
   int get connectedCount => ports.where((p) => p.conn).length;
@@ -712,6 +759,8 @@ class GatewayProvider extends ChangeNotifier {
           _modelName = data['model']?.toString() ?? '';
           _lastSeen = DateTime.now();
 
+          _pinSet = data['pinSet'] is bool ? data['pinSet'] as bool : null;
+          if (DateTime.now().difference(_settingsTouchedAt) > _autoLock) _settingsPin = '';
           _relayState = data['relay'] == true;
           _uptimeSecs = (data['uptime'] as num?)?.toInt() ?? 0;
           if (data['logInterval'] != null) {
@@ -759,8 +808,8 @@ class GatewayProvider extends ChangeNotifier {
               TelemetrySnapshot(timestamp: DateTime.now(), ports: ports));
         } else {
           _markError(res.statusCode == 401
-              ? 'Wrong board password. Update it in Settings.'
-              : 'The board answered with an error (HTTP ${res.statusCode}).');
+              ? 'Wrong device password. Update it in Settings, Connection.'
+              : 'The device answered with an error (HTTP ${res.statusCode}).');
         }
       } catch (e) {
         if (!_isCurrent(gen)) return;
@@ -970,7 +1019,7 @@ class GatewayProvider extends ChangeNotifier {
     Duration timeout = const Duration(seconds: 6),
   }) async {
     if (isCloudMode) {
-      throw BoardException('Switch to Local LAN mode (on site) to do this.');
+      throw BoardException('Connect to the device over Wi-Fi to do this.');
     }
     final http.Response res;
     try {
@@ -978,6 +1027,7 @@ class GatewayProvider extends ChangeNotifier {
           .replace(queryParameters: (query == null || query.isEmpty) ? null : query);
       final headers = {
         'Authorization': _basicAuthHeader,
+        if (_settingsPin.isNotEmpty) 'X-Settings-Pin': _settingsPin,
         if (jsonBody != null) 'Content-Type': 'application/json',
       };
       res = await (method == 'GET'
@@ -994,10 +1044,14 @@ class GatewayProvider extends ChangeNotifier {
     } catch (_) {
       // Some replies (e.g. 401) are plain text.
     }
-    if (res.statusCode == 401) throw BoardException('Wrong board password. Update it in Settings.');
+    if (res.statusCode == 401) throw BoardException('Wrong device password. Update it in Settings, Connection.');
+    if (data['code'] == 'pin' && _settingsPin.isNotEmpty) {
+      _settingsPin = '';
+      notifyListeners();
+    }
     if (res.statusCode < 200 || res.statusCode >= 300) {
       throw BoardException((data['msg'] ?? data['error'])?.toString() ??
-          'The board refused the request (HTTP ${res.statusCode}).');
+          'The device refused the request (HTTP ${res.statusCode}).');
     }
     return data;
   }
@@ -1092,7 +1146,7 @@ class GatewayProvider extends ChangeNotifier {
       }
     }
     if (data['status'] == 'idle') {
-      throw BoardException('The board restarted during the scan. Please try again.');
+      throw BoardException('The device restarted during the scan. Please try again.');
     }
     return ProbeScanResult(
       found: (data['found'] as List? ?? const [])
@@ -1141,7 +1195,7 @@ class GatewayProvider extends ChangeNotifier {
       unawaited(_saveSetting('alarm_max', maxT));
       unawaited(_saveSetting('alarm_min', minT));
     } else {
-      _alarmEditAt = null; // let the next poll restore the board's real limits
+      _alarmEditAt = null; // let the next poll restore the device's real limits
     }
     return err;
   }

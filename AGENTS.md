@@ -6,7 +6,7 @@ See [`CLAUDE.md`](CLAUDE.md) for the complete architecture index, field workflow
 
 | Folder | Stack | Detailed guide |
 |---|---|---|
-| `firmware/` | ESP32 / Arduino C++ (`v1.3.0`) | [`firmware/AGENTS.md`](firmware/AGENTS.md) |
+| `firmware/` | ESP32 / Arduino C++ (`v1.3.1`) | [`firmware/AGENTS.md`](firmware/AGENTS.md) |
 | `server/` | Node.js 22 + Express + TypeScript + PostgreSQL (Render) | [`server/AGENTS.md`](server/AGENTS.md) |
 | `app/` | Flutter / Dart | [`app/AGENTS.md`](app/AGENTS.md) |
 | `cloud/` | Legacy Cloudflare Worker + D1 | [`cloud/AGENTS.md`](cloud/AGENTS.md) |

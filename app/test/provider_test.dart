@@ -15,12 +15,13 @@ import 'package:tsense/main.dart';
 http.Response _json(Object body, [int status = 200]) =>
     http.Response.bytes(utf8.encode(json.encode(body)), status, headers: {'content-type': 'application/json'});
 
-Map<String, dynamic> _boardStatus({bool relay = false}) => {
+Map<String, dynamic> _boardStatus({bool relay = false, bool? pinSet}) => {
       'deviceId': 'roomAlert-A1',
       'mac': 'AA:BB',
       'fw': '1.3.0',
       'model': 'roomAlert-2W',
       'relay': relay,
+      if (pinSet != null) 'pinSet': pinSet,
       'uptime': 90,
       'logInterval': 30,
       'thresholds': {'min': 2, 'max': 8},
@@ -184,7 +185,7 @@ void main() {
           req.headers['Authorization'] == 'Basic ${base64Encode(utf8.encode('admin:secret'))}'
               ? _json(_boardStatus())
               : http.Response('Unauthorized', 401));
-      expect(await gw.connectTechnician('192.168.4.1', 'nope'), contains('Wrong board password'));
+      expect(await gw.connectTechnician('192.168.4.1', 'nope'), contains('Wrong device password'));
       expect(gw.session, SessionKind.none);
       expect(await gw.connectTechnician('not an ip!', ''), contains('IP address'));
       expect(await gw.connectTechnician('http://192.168.4.1/', 'secret'), isNull);
@@ -192,7 +193,7 @@ void main() {
       await _until(() => gw.state == GatewayState.connected);
       expect(gw.isHot(9.5), isTrue);
       expect(gw.uplink!.ok, isFalse);
-      expect(gw.uplink!.message, contains('rejected'));
+      expect(gw.uplink!.message, contains('did not accept'));
       gw.dispose();
     });
 
@@ -258,7 +259,7 @@ void main() {
       expect(gw.openCloudAlertCount, 1);
       expect(await gw.acknowledgeAlert(7), isNull);
       expect(gw.openCloudAlertCount, 0);
-      expect(await gw.testBuzzer(), contains('Local LAN'));
+      expect(await gw.testBuzzer(), contains('over Wi-Fi'));
       gw.dispose();
     });
 
@@ -312,14 +313,30 @@ void main() {
       return gw;
     }
 
+    Future<void> settle(WidgetTester tester) async {
+      for (var i = 0; i < 16; i++) {
+        await tester.pump(const Duration(milliseconds: 60));
+      }
+    }
+
+    Future<void> open(WidgetTester tester, String row) async {
+      await tester.ensureVisible(find.text(row).last);
+      await tester.pump();
+      await tester.tap(find.text(row).last);
+      await settle(tester);
+      expect(find.byType(BackButton), findsOneWidget, reason: row);
+    }
+
     Future<void> finish(WidgetTester tester, GatewayProvider gw) async {
       await tester.pumpWidget(const SizedBox());
       gw.dispose();
       await tester.pump(const Duration(seconds: 90)); // drain timers
     }
 
-    testWidgets('technician path opens board setup and applies a scan', (tester) async {
+    testWidgets('technician can reach every setting and apply a scan', (tester) async {
+      Map<String, String>? limits;
       final gw = await pump(tester, (req) async {
+        if (req.url.path == '/api/thresholds') limits = req.url.queryParameters;
         if (req.url.path == '/api/pin_scan') {
           return _json({
             'status': 'ok',
@@ -330,29 +347,118 @@ void main() {
         }
         return _json(_boardStatus());
       });
-      expect(find.text('Sign In'), findsOneWidget);
-      expect(find.byType(BottomNavigationBar), findsNothing);
-      await tester.tap(find.text('On-site setup'));
+      expect(find.text('Sign in'), findsNWidgets(2)); // heading and button
+      expect(find.byType(NavigationBar), findsNothing);
+      await tester.tap(find.text('Connect to it over Wi-Fi'));
       await tester.pump();
-      await tester.tap(find.text('Connect to Board'));
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.text('Hardware Pin Mapping & Discovery'), findsOneWidget);
+      await tester.tap(find.text('Connect'));
+      await settle(tester);
+      expect(find.text('Chiller with a fairly long name is too hot'), findsOneWidget);
+      expect(find.text('1.5° above the limit'), findsOneWidget);
+      expect(find.text('Not connected'), findsOneWidget);
+      expect(find.text('Alerts'), findsNothing); // kept by the server only
 
-      await tester.ensureVisible(find.text('Auto-Scan Probes'));
-      await tester.pump();
-      await tester.tap(find.text('Auto-Scan Probes'));
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.ensureVisible(find.text('Apply Detected Pins'));
-      await tester.pump();
-      await tester.tap(find.text('Apply Detected Pins'));
-      await tester.pump();
-      expect(find.textContaining('Zone 1 LED moved to GPIO'), findsOneWidget);
-      for (final tab in ['Dashboard', 'Devices', 'Alerts', 'Settings']) {
-        await tester.tap(find.text(tab).last);
-        await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.text('Settings'));
+      await settle(tester);
+      // Every page opens and fits.
+      for (final page in ['Probes', 'Limits', 'Records', 'Wi-Fi', 'Website link', 'Connection', 'Password and PIN', 'Software', 'Clock and restart']) {
+        await open(tester, page);
+        await tester.tap(find.byType(BackButton));
+        await settle(tester);
       }
+
+      await open(tester, 'Limits');
+      await tester.enterText(find.byType(TextField).first, '9');
+      await tester.tap(find.text('Save'));
+      await settle(tester);
+      expect(find.text('The lowest must be below the highest.'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).first, '-3,5');
+      await tester.tap(find.text('Save'));
+      await settle(tester);
+      expect(limits, {'max': '8.0', 'min': '-3.5'});
+      await tester.tap(find.byType(BackButton));
+      await settle(tester);
+
+      await open(tester, 'Wiring');
+      await tester.tap(find.text('Find probes').last);
+      await settle(tester);
+      expect(find.textContaining('pin 2 (4.5°C)'), findsOneWidget);
+      await tester.ensureVisible(find.text('Use these pins'));
+      await tester.pump();
+      await tester.tap(find.text('Use these pins'));
+      await tester.pump();
+      expect(find.textContaining('light 1 moved to pin'), findsOneWidget);
+      await finish(tester, gw);
+    });
+
+    testWidgets('a caretaker cannot open settings without the PIN', (tester) async {
+      String? pin = '2468';
+      final refused = <String>[];
+      final gw = await pump(tester, (req) async {
+        if (req.method == 'GET') return _json(_boardStatus(pinSet: pin != null));
+        if (pin != null && req.headers['X-Settings-Pin'] != pin) {
+          refused.add(req.url.path);
+          return _json({'code': 'pin', 'msg': 'That PIN is not right.'}, 403);
+        }
+        if (req.url.path == '/api/settings_pin') pin = req.url.queryParameters['pin'];
+        return _json({'status': 'ok', 'relay': true});
+      });
+      await gw.connectTechnician('192.168.4.1', '');
+      await settle(tester);
+      expect(find.byType(Switch), findsNothing); // relay is shown, not switchable
+      await tester.tap(find.text('Settings'));
+      await settle(tester);
+      expect(find.text('Settings are locked'), findsOneWidget);
+      expect(find.text('Wiring'), findsNothing);
+      expect(find.text('Disconnect'), findsOneWidget);
+
+      await tester.enterText(find.byType(TextField), '1111');
+      await tester.tap(find.text('Unlock'));
+      await settle(tester);
+      expect(find.text('That PIN is not right.'), findsOneWidget);
+      expect(gw.settingsLocked, isTrue);
+      expect(await gw.saveAlarmRules(9, 1), isNotNull); // refused by the device too
+      expect(refused, ['/api/unlock', '/api/thresholds']);
+
+      await tester.enterText(find.byType(TextField), '2468');
+      await tester.tap(find.text('Unlock'));
+      await settle(tester);
+      expect(find.text('Wiring'), findsOneWidget);
+      await open(tester, 'Password and PIN');
+      await tester.enterText(find.byType(TextField).at(0), '9753');
+      await tester.enterText(find.byType(TextField).at(1), '9753');
+      await tester.tap(find.text('Change PIN'));
+      await settle(tester);
+      expect(pin, '9753');
+      expect(await gw.saveAlarmRules(9, 1), isNull); // keeps working with the new PIN
+      gw.lockSettings();
+      await settle(tester);
+      expect(find.text('Settings are locked'), findsWidgets); // open pages lock as well
+      await finish(tester, gw);
+    });
+
+    testWidgets('the first visit to settings creates the PIN', (tester) async {
+      String? pin;
+      final gw = await pump(tester, (req) async {
+        if (req.url.path == '/api/settings_pin') pin = req.url.queryParameters['pin'];
+        return _json(_boardStatus(pinSet: pin != null));
+      });
+      await gw.connectTechnician('192.168.4.1', '');
+      await settle(tester);
+      await tester.tap(find.text('Settings'));
+      await settle(tester);
+      expect(find.text('Create a settings PIN'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).at(0), '2468');
+      await tester.enterText(find.byType(TextField).at(1), '2469');
+      await tester.tap(find.text('Save PIN'));
+      await settle(tester);
+      expect(find.text('The two PINs are different.'), findsOneWidget);
+      await tester.enterText(find.byType(TextField).at(0), '2468');
+      await tester.enterText(find.byType(TextField).at(1), '2468');
+      await tester.tap(find.text('Save PIN'));
+      await settle(tester);
+      expect(pin, '2468');
+      expect(find.text('Wiring'), findsOneWidget);
       await finish(tester, gw);
     });
 
@@ -361,33 +467,39 @@ void main() {
       SharedPreferences.setMockInitialValues(
           {'cloud_base_url': 'https://c.test', 'cloud_token': 'tok', 'cloud_role': 'company_admin'});
       final gw = await pump(tester, cloud.call);
-      expect(find.text('Cold room 1'), findsOneWidget);
+      await tester.tap(find.text('Cold room 1'));
+      await settle(tester);
       await tester.tap(find.text('Cold room 2'));
-      await tester.pump(const Duration(milliseconds: 50));
+      await settle(tester);
       expect(gw.cloudSelectedDeviceId, 'dev-2');
-      await tester.tap(find.text('Alerts').last);
-      await tester.pump(const Duration(milliseconds: 50));
+      await tester.tap(find.text('Alerts'));
+      await settle(tester);
       expect(find.text('Cold room 2 stopped reporting'), findsOneWidget);
       await tester.tap(find.text('Acknowledge'));
-      await tester.pump(const Duration(milliseconds: 50));
-      await tester.pump(const Duration(milliseconds: 50));
+      await settle(tester);
       expect(cloud.acked, ['7']);
-      expect(find.text('Nothing to review.'), findsOneWidget);
-      await tester.tap(find.text('Settings').last);
-      await tester.pump(const Duration(milliseconds: 50));
-      expect(find.text('Hardware Pin Mapping & Discovery'), findsNothing);
-      expect(find.textContaining('Signed in as'), findsOneWidget);
+      expect(find.text('Nothing to review'), findsOneWidget);
+      await tester.tap(find.text('Account'));
+      await settle(tester);
+      expect(find.text('Wiring'), findsNothing);
+      expect(find.text('Acme'), findsOneWidget);
+      await open(tester, 'Set up a device');
       await finish(tester, gw);
     });
 
-    testWidgets('viewer gets the read-only dashboard', (tester) async {
+    testWidgets('viewer gets the same screens, read-only', (tester) async {
       SharedPreferences.setMockInitialValues(
           {'cloud_base_url': 'https://c.test', 'cloud_token': 'tok', 'cloud_role': 'viewer'});
       final gw = await pump(tester, FakeCloud(role: 'viewer').call);
-      expect(find.text('Temperature History'), findsOneWidget);
+      expect(find.text('Cold room 1'), findsOneWidget);
+      await tester.tap(find.text('Alerts'));
+      await settle(tester);
       expect(find.text('Cold room 2 stopped reporting'), findsOneWidget);
       expect(find.text('Acknowledge'), findsNothing);
-      expect(find.byType(BottomNavigationBar), findsNothing);
+      expect(find.text('Settings'), findsNothing);
+      await tester.tap(find.text('Account'));
+      await settle(tester);
+      expect(find.text('Set up a device'), findsNothing);
       await finish(tester, gw);
     });
   });

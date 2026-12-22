@@ -1,6 +1,6 @@
 # RoomAlert ESP32 Firmware (`firmware/`) — Agent Guide
 
-Unified ESP32 (Arduino C++) firmware (`v1.3.0`) for **all** RoomAlert hardware variants (2W, 4W, 5W, 6W, and custom-wired deployed boards).
+Unified ESP32 (Arduino C++) firmware (`v1.3.1`) for **all** RoomAlert hardware variants (2W, 4W, 5W, 6W, and custom-wired deployed boards).
 
 ## Key Capabilities (`mrichbiggerDevice.ino`)
 - **Full Runtime Pin Configuration (NVS + SD):**
@@ -9,7 +9,7 @@ Unified ESP32 (Arduino C++) firmware (`v1.3.0`) for **all** RoomAlert hardware v
 - **On-Site Discovery for Unknown Deployed Boards:**
   - `POST /api/pin_scan[?all=1]` starts a background scan (`202 {"status":"scanning"}`); poll `GET /api/pin_scan` until `status` is `ok` for `found[{pin,count,temp,configured}]` and `skipped[]`. Relay/buzzer pins are skipped unless `all=1`.
   - `POST /api/pin_test?pin=<gpio>&mode=blink|high|low[&ms=200..5000]` — test pulse on any allowed GPIO; the pin's normal role is restored afterwards.
-- **On-board web UI:** `dashboard.html` (Setup tab) has the same pin mapping, scan, tester and cloud uplink forms as the app, so a plain browser is enough on site.
+- **On-board web UI:** `dashboard.html` has two pages: Temperatures (anyone with the device password) and Settings (also needs the settings PIN). Settings holds the same topics as the app, with pin mapping, scan and tester under Wiring. Run `python3 tools/embed_webpage.py` after editing it.
 - **Never block in an HTTP handler.** Handlers run on the async_tcp task, which the watchdog monitors. Queue work and do it in `loop()` (scan, pin test, reboot, upload all do this).
 - **Cloud Uplink & Multi-Tenant Auth:**
   - `POST /api/cloud_config?url=...&device_id=...&device_key=...` — configures Render URL, Device ID, and `X-Device-Key` without pulling the SD card (saved to NVS + `/cloud.txt`).
@@ -26,7 +26,8 @@ Unified ESP32 (Arduino C++) firmware (`v1.3.0`) for **all** RoomAlert hardware v
 - `GET /api/status` — live temperatures, uptime, SD usage, relay, thresholds, offsets, and full `config` object.
 - `GET /api/device_config` / `POST /api/device_config` — read/update `sensors`, `sensor_pins`, `led_pins`, `relay_pin`, `relay_active_low`, `buzzer_pin`, `auto_update`, `reboot`.
 - `POST /api/cloud_config` — update `url`, `device_id`, `device_key`, `tls`. Sends a test reading at once; the result shows in `/api/status` → `cloud`.
-- `POST /api/admin_password?password=` — change the board password (4–64 chars). Forgotten? Put an empty `/reset_password.txt` on the SD card and reboot.
+- `POST /api/admin_password?password=` — change the board password (4–64 chars). Forgotten? Put an empty `/reset_password.txt` on the SD card and reboot. This also removes the settings PIN.
+- **Settings PIN:** `POST /api/settings_pin?pin=<4-8 digits>` sets or changes it; `POST /api/unlock` checks it. Once set, every request that changes something must carry `X-Settings-Pin`, else `403 {"code":"pin"}`; five wrong tries give `429` for a minute. New endpoints that change anything must call `canChange()`, read-only ones `isAuthorized()`. `pinSet` in `/api/status` says whether one exists.
 - `POST` / `GET /api/pin_scan` — start / poll the DS18B20 scan.
 - `POST /api/pin_test` — blink/pulse a GPIO for 1.5s.
 - `POST /api/check_update` — trigger immediate remote OTA check.
