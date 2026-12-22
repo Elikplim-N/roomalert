@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RoomAlert Cloud — Fleet &amp; Telemetry Portal</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Auth / First-Run Setup View -->
+  <div id="auth-view" class="auth-shell hidden">
+    <div class="auth-card">
+      <div class="brand-lockup">
+        <div class="brand-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/>
+          </svg>
+        </div>
+        <div>
+          <h1>RoomAlert Cloud</h1>
+          <p class="subtitle">Multi-Company Telemetry &amp; OTA Management</p>
+        </div>
+      </div>
+
+      <!-- Setup form (shown only on first run) -->
+      <form id="setup-form" class="form-stack hidden">
+        <div class="info-banner">
+          First-time setup: create your operator company and Superadmin account.
+        </div>
+        <label>
+          <span>Operator Company Name</span>
+          <input type="text" id="setup-company" placeholder="e.g. R-Tech Solutions" required />
+        </label>
+        <label>
+          <span>Your Name</span>
+          <input type="text" id="setup-name" placeholder="Admin Name" required />
+        </label>
+        <label>
+          <span>Admin Email</span>
+          <input type="email" id="setup-email" placeholder="admin@company.com" required />
+        </label>
+        <label>
+          <span>Password (min 6 chars)</span>
+          <input type="password" id="setup-password" minlength="6" required />
+        </label>
+        <div id="setup-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Initialize Cloud Platform</button>
+      </form>
+
+      <!-- Login form -->
+      <form id="login-form" class="form-stack hidden">
+        <label>
+          <span>Email Address</span>
+          <input type="email" id="login-email" placeholder="you@company.com" required />
+        </label>
+        <label>
+          <span>Password</span>
+          <input type="password" id="login-password" required />
+        </label>
+        <div id="login-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- Main Portal Shell -->
+  <div id="app-view" class="app-shell hidden">
+    <aside class="sidebar">
+      <div class="brand-lockup compact">
+        <div class="brand-icon">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path d="M14 14.76V3.5a2.5 2.5 0 0 0-5 0v11.26a4.5 4.5 0 1 0 5 0z"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">RoomAlert</div>
+          <div class="brand-tag">CLOUD FLEET</div>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-tab="fleet">
+          <span>Fleet Overview</span>
+        </button>
+        <button class="nav-item" data-tab="alerts">
+          <span>Alerts</span>
+          <span id="nav-alert-badge" class="badge badge-danger hidden">0</span>
+        </button>
+        <button class="nav-item" data-tab="companies" id="nav-companies">
+          <span>Companies &amp; Access</span>
+        </button>
+        <button class="nav-item" data-tab="firmware" id="nav-firmware">
+          <span>OTA Firmware</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-card">
+          <div class="user-name" id="user-name">—</div>
+          <div class="user-meta" id="user-meta">—</div>
+        </div>
+        <button id="logout-btn" class="btn btn-ghost btn-full">Sign Out</button>
+      </div>
+    </aside>
+
+    <main class="main-content">
+      <header class="topbar">
+        <div>
+          <h2 id="page-title">Fleet Overview</h2>
+          <p id="page-subtitle" class="muted">Real-time multi-site temperature monitoring</p>
+        </div>
+        <div class="topbar-actions">
+          <button id="refresh-btn" class="btn btn-secondary">Refresh</button>
+          <button id="open-register-device-btn" class="btn btn-primary">+ Register Device</button>
+        </div>
+      </header>
+
+      <!-- Tab: Fleet -->
+      <section id="tab-fleet" class="tab-panel">
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">Total Devices</div>
+            <div class="kpi-value" id="kpi-total">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Online Now</div>
+            <div class="kpi-value text-success" id="kpi-online">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Open Alerts</div>
+            <div class="kpi-value text-danger" id="kpi-alerts">0</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Active Firmware</div>
+            <div class="kpi-value" id="kpi-fw">—</div>
+          </div>
+        </div>
+
+        <div class="toolbar">
+          <input id="device-search" type="search" placeholder="Search by name, device ID, location, or company..." />
+        </div>
+
+        <div id="devices-grid" class="devices-grid"></div>
+      </section>
+
+      <!-- Tab: Alerts -->
+      <section id="tab-alerts" class="tab-panel hidden">
+        <div class="panel-card">
+          <div class="panel-header">
+            <h3>Temperature Breach Alerts</h3>
+            <label class="inline-check">
+              <input type="checkbox" id="alerts-open-only" checked />
+              <span>Unacknowledged only</span>
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Time</th>
+                  <th>Company</th>
+                  <th>Device</th>
+                  <th>Zone</th>
+                  <th>Reading</th>
+                  <th>Condition</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="alerts-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Companies & Access -->
+      <section id="tab-companies" class="tab-panel hidden">
+        <div class="two-col">
+          <div class="panel-card">
+            <div class="panel-header">
+              <h3>Companies</h3>
+            </div>
+            <form id="create-company-form" class="inline-form hidden">
+              <input type="text" id="new-company-name" placeholder="Client Company Name" required />
+              <select id="new-company-plan">
+                <option value="standard">Standard</option>
+                <option value="pro">Pro</option>
+                <option value="enterprise">Enterprise</option>
+              </select>
+              <button type="submit" class="btn btn-primary">Add</button>
+            </form>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Company</th><th>Plan</th><th>Devices</th><th>Users</th></tr>
+                </thead>
+                <tbody id="companies-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <h3>Users</h3>
+            </div>
+            <form id="create-user-form" class="form-grid">
+              <select id="new-user-company" required></select>
+              <input type="text" id="new-user-name" placeholder="Full Name" required />
+              <input type="email" id="new-user-email" placeholder="user@client.com" required />
+              <input type="password" id="new-user-password" placeholder="Password (min 6)" minlength="6" required />
+              <select id="new-user-role">
+                <option value="viewer">Viewer (Read-only)</option>
+                <option value="company_admin">Company Admin</option>
+                <option value="superadmin">Superadmin</option>
+              </select>
+              <button type="submit" class="btn btn-primary">Create User</button>
+            </form>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Name</th><th>Email</th><th>Company</th><th>Role</th></tr>
+                </thead>
+                <tbody id="users-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: Firmware OTA -->
+      <section id="tab-firmware" class="tab-panel hidden">
+        <div class="two-col">
+          <div class="panel-card" id="upload-fw-card">
+            <div class="panel-header">
+              <h3>Publish OTA Firmware Release</h3>
+            </div>
+            <p class="muted small">
+              Upload a compiled ESP32 <code>.bin</code> binary. Devices automatically check
+              <code>/api/firmware/latest</code> on boot and every 6 hours, verify the MD5 checksum, and self-update.
+            </p>
+            <form id="upload-fw-form" class="form-stack">
+              <label>
+                <span>Version (SemVer)</span>
+                <input type="text" id="fw-version" placeholder="e.g. 1.2.1" required />
+              </label>
+              <label>
+                <span>Target Model</span>
+                <select id="fw-model">
+                  <option value="all">All Models (Unified Firmware)</option>
+                  <option value="roomAlert-2W">roomAlert-2W only</option>
+                  <option value="roomAlert-4W">roomAlert-4W only</option>
+                  <option value="roomAlert-5W">roomAlert-5W only</option>
+                  <option value="roomAlert-6W">roomAlert-6W only</option>
+                </select>
+              </label>
+              <label>
+                <span>Compiled Firmware Binary (.bin)</span>
+                <input type="file" id="fw-file" accept=".bin" required />
+              </label>
+              <label>
+                <span>Release Notes</span>
+                <textarea id="fw-notes" rows="3" placeholder="What changed in this build..."></textarea>
+              </label>
+              <div id="fw-error" class="error-msg hidden"></div>
+              <button type="submit" class="btn btn-primary">Upload &amp; Activate Release</button>
+            </form>
+          </div>
+
+          <div class="panel-card">
+            <div class="panel-header">
+              <h3>Release History</h3>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>Version</th><th>Target</th><th>Size / MD5</th><th>Status</th><th>Action</th></tr>
+                </thead>
+                <tbody id="fw-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Register Device -->
+  <div id="register-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Register RoomAlert Device</h3>
+        <button class="icon-btn" data-close-modal="register-modal">&times;</button>
+      </div>
+      <form id="register-device-form" class="form-stack">
+        <label id="reg-company-wrap">
+          <span>Company</span>
+          <select id="reg-company"></select>
+        </label>
+        <label>
+          <span>Device ID (shown in T-Sense app / MAC ID)</span>
+          <input type="text" id="reg-device-id" placeholder="e.g. roomAlert-A1B2C3" required />
+        </label>
+        <label>
+          <span>Friendly Name</span>
+          <input type="text" id="reg-name" placeholder="e.g. Main Cold Room" required />
+        </label>
+        <label>
+          <span>Site / Location</span>
+          <input type="text" id="reg-location" placeholder="e.g. Accra Warehouse B" />
+        </label>
+        <label>
+          <span>Probe Count</span>
+          <select id="reg-sensors">
+            <option value="2">2W (2 probes)</option>
+            <option value="4">4W (4 probes)</option>
+            <option value="5">5W (5 probes)</option>
+            <option value="6" selected>6W (6 probes)</option>
+          </select>
+        </label>
+        <div id="reg-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Register &amp; Generate Device Key</button>
+      </form>
+
+      <div id="reg-success" class="hidden">
+        <div class="success-banner">
+          <strong>Device Registered!</strong> Copy this secret key now and enter it in the T-Sense app under
+          <em>Settings &rarr; Cloud Uplink</em>. It will not be shown again.
+        </div>
+        <div class="copy-box">
+          <div class="copy-label">Cloud Server URL</div>
+          <code id="reg-out-url"></code>
+        </div>
+        <div class="copy-box">
+          <div class="copy-label">Device ID</div>
+          <code id="reg-out-id"></code>
+        </div>
+        <div class="copy-box">
+          <div class="copy-label">Device Secret Key (X-Device-Key)</div>
+          <code id="reg-out-key"></code>
+        </div>
+        <button class="btn btn-secondary btn-full" data-close-modal="register-modal">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal: Device Detail & History Chart -->
+  <div id="detail-modal" class="modal hidden">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <div>
+          <h3 id="detail-title">Device Details</h3>
+          <div id="detail-sub" class="muted small"></div>
+        </div>
+        <button class="icon-btn" data-close-modal="detail-modal">&times;</button>
+      </div>
+      <div id="detail-sensors" class="sensor-strip"></div>
+      <div class="chart-box">
+        <div class="chart-title">Recent Temperature History (Last 50 Readings)</div>
+        <div id="detail-chart"></div>
+      </div>
+      <div class="detail-footer">
+        <div id="detail-meta" class="muted small"></div>
+        <div class="detail-actions">
+          <button id="rotate-key-btn" class="btn btn-secondary">Rotate Device Key</button>
+          <button id="delete-device-btn" class="btn btn-danger">Delete Device</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

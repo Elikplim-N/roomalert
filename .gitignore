@@ -1,9 +1,12 @@
-# --- cloud (Node / Cloudflare Worker) ---
+# --- cloud & server (Node / TypeScript) ---
 node_modules/
 .wrangler/
 dist/
 .dev.vars
 *.log
+*.sqlite
+*.sqlite-*
+.env
 
 # --- app (Flutter / Dart) ---
 app/.dart_tool/

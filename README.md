@@ -1,47 +1,22 @@
-# RoomAlert
+# RoomAlert — Multi-Company Temperature Monitoring Platform
 
-Temperature-monitoring system for the RoomAlert fleet, in one repo:
+Complete end-to-end temperature monitoring system built for deploying and managing RoomAlert ESP32 units across multiple client companies.
 
-```
-roomalert/
-├── firmware/   ESP32 (Arduino) — reads 1–6 DS18B20 sensors, local web UI, OTA, cloud upload
-├── cloud/      Cloudflare Worker + D1 — receives telemetry and serves it to the app
-└── app/        Flutter app — views sensor data (Android / iOS / desktop / web)
-```
+## Monorepo Layout
 
-## How the three pieces connect
+- **[`firmware/`](firmware/)** — Unified ESP32 Arduino firmware (`v1.2.0`) supporting 1–6 DS18B20 probes, runtime-configurable pins (probes, LEDs, relay + polarity, buzzer) persisted in NVS + SD, GPIO probe auto-scanner, pin tester, local dashboard, and pull-OTA updates.
+- **[`server/`](server/)** — Multi-tenant Node.js + TypeScript + PostgreSQL cloud backend & Web Portal ready for **Render** (`render.yaml`): company isolation, user roles, per-device API keys, live telemetry, threshold alerts, and OTA `.bin` hosting.
+- **[`app/`](app/)** — Cross-platform Flutter app (**T-Sense**) for on-site hardware pin configuration & provisioning over local Wi-Fi and remote monitoring via Render Cloud.
+- **[`cloud/`](cloud/)** — Legacy Cloudflare Worker + D1 receiver.
+- **[`render.yaml`](render.yaml)** — One-click Render Blueprint (Web Service + PostgreSQL database).
 
-```
- ┌──────────┐   POST telemetry    ┌──────────┐   GET /api/telemetry   ┌──────────┐
- │ firmware │ ──────────────────▶ │  cloud   │ ─────────────────────▶ │   app    │
- │ (ESP32)  │                     │ (Worker) │                        │ (Flutter)│
- └────┬─────┘                     └──────────┘                        └────┬─────┘
-      │                                                                    │
-      └────────── GET /api/status  (direct Wi-Fi, same LAN) ───────────────┘
-```
+## Quick Deploy to Render
 
-The app has three data modes: **Simulated** (no hardware), **ESP32 Wi-Fi**
-(direct LAN, reads the device's `/api/status`), and **Cloud** (reads the
-Worker's `/api/telemetry`, works from anywhere).
+1. Push this repo to GitHub (`Elikplim-N/roomalert`).
+2. Open [Render Dashboard](https://dashboard.render.com/) -> **New +** -> **Blueprint** -> select `Elikplim-N/roomalert`.
+3. Render automatically creates the PostgreSQL database (`roomalert-db`) and web service (`roomalert-cloud`).
+4. Visit your live Render URL to create the initial Superadmin account, add client companies, register devices, and publish OTA `.bin` releases.
 
-## Shared data contract
+## Continuing Development with Claude Code
 
-A unit reports **1–6 sensor ports** (set by `NUM_SENSORS` in the firmware;
-`maxSensors`/`MAX_PORTS` = 6 in the app and Worker). Disconnected ports use
-`temp: null`, `conn: false`. Keep these JSON shapes in sync across all three
-folders — see each folder's `AGENTS.md`.
-
-## Quick start per piece
-
-| Folder | Commands |
-|--------|----------|
-| `firmware/` | Open `mrichbiggerDevice.ino` in Arduino IDE → Verify → Upload |
-| `cloud/` | `cd cloud && npm install && npm test && npx wrangler deploy` |
-| `app/` | `cd app && flutter pub get && flutter analyze && flutter run -d chrome` |
-
-## Wiring the cloud path end-to-end
-
-1. `cd cloud && npx wrangler deploy` → note the printed Worker URL.
-2. `npx wrangler d1 migrations apply roomalert_db --remote` (adds ports 3–6).
-3. Put that URL + a `deviceId` in **both** `firmware/` (`CLOUD_URL`,
-   `CLOUD_DEVICE_ID`) and the **app** (Settings → Cloud). They must match.
+See [`CLAUDE.md`](CLAUDE.md) for the complete codebase index, verified build/test commands, and prioritized next steps.

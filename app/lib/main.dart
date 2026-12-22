@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'gateway_provider.dart';
+import 'hardware_config_card.dart';
 
 void main() {
   runApp(
@@ -261,13 +262,20 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   ],
                 ),
                 const SizedBox(height: 8),
-                const Text(
-                  'Direct LAN/AP Mode',
-                  style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Color(0xFF475569)),
+                Text(
+                  gateway.isCloudMode ? 'Render Cloud Mode' : 'Direct LAN/AP Mode',
+                  style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Color(0xFF475569)),
                 ),
                 Padding(
                   padding: const EdgeInsets.only(top: 4.0),
-                  child: Text('IP: ${gateway.ipAddress}', style: const TextStyle(fontSize: 10, color: Color(0xFF94A3B8))),
+                  child: Text(
+                    gateway.isCloudMode
+                        ? (gateway.cloudSelectedDeviceId.isNotEmpty
+                            ? 'Device: ${gateway.cloudSelectedDeviceId}'
+                            : 'Cloud: ${gateway.cloudBaseUrl}')
+                        : 'IP: ${gateway.ipAddress}',
+                    style: const TextStyle(fontSize: 10, color: Color(0xFF94A3B8)),
+                  ),
                 ),
               ],
             ),
@@ -752,6 +760,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
         ),
         const SizedBox(height: 24),
         _buildSettingsForm(gateway),
+        const SizedBox(height: 20),
+        RenderCloudMonitorCard(gateway: gateway),
+        const SizedBox(height: 20),
+        HardwarePinConfigCard(gateway: gateway),
+        const SizedBox(height: 20),
+        CloudUplinkCard(gateway: gateway),
         const SizedBox(height: 20),
         _buildAlarmRulesCard(gateway),
         const SizedBox(height: 20),
@@ -1591,6 +1605,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
           _field('Basic Auth Username', gateway.wifiUser, (v) => gateway.setWifiCredentials(v, gateway.wifiPass)),
           const SizedBox(height: 12),
           _field('Basic Auth Password', gateway.wifiPass, (v) => gateway.setWifiCredentials(gateway.wifiUser, v), obscure: true),
+          const SizedBox(height: 12),
+          _field('Data Logging Interval (seconds)', gateway.logIntervalSecs.toString(), (v) {
+            final secs = int.tryParse(v);
+            if (secs != null && secs > 0) {
+              gateway.saveLogInterval(secs);
+            }
+          }),
 
           const SizedBox(height: 32),
           SizedBox(
@@ -2186,6 +2207,13 @@ void _showSettingsModal(BuildContext context) {
                   _field('Username', gateway.wifiUser, (v) => gateway.setWifiCredentials(v, gateway.wifiPass)),
                   const SizedBox(height: 12),
                   _field('Password', gateway.wifiPass, (v) => gateway.setWifiCredentials(gateway.wifiUser, v), obscure: true),
+                  const SizedBox(height: 12),
+                  _field('Data Logging Interval (seconds)', gateway.logIntervalSecs.toString(), (v) {
+                    final secs = int.tryParse(v);
+                    if (secs != null && secs > 0) {
+                      gateway.saveLogInterval(secs);
+                    }
+                  }),
                   const SizedBox(height: 28),
                   SizedBox(
                     width: double.infinity,

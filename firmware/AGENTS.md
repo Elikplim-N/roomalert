@@ -1,71 +1,39 @@
-# roomAlert-6W — agent handoff
+# RoomAlert ESP32 Firmware (`firmware/`) — Agent Guide
 
-ESP32 (Arduino) firmware for the **RoomAlert** monitor: reads 1–6 DS18B20
-temperature sensors, drives a relay + buzzer, serves a local web dashboard,
-logs to SD, supports OTA, and uploads telemetry to the cloud.
+Unified ESP32 (Arduino C++) firmware (`v1.2.0`) for **all** RoomAlert hardware variants (2W, 4W, 5W, 6W, and custom-wired deployed boards).
 
-## The fleet (3 repos)
+## Key Capabilities (`mrichbiggerDevice.ino`)
+- **Full Runtime Pin Configuration (NVS + SD):**
+  - Active sensor count (`1–6`), per-zone `sensorPins`, per-zone `ledPins`, `relayPin` (`-1` = disabled), `relayActiveLow` (`true`/`false`), `buzzerPin` (`-1` = disabled), and `autoUpdate` are ALL runtime settings.
+  - Stored in **ESP32 NVS (`Preferences` namespace `"roomalert"`)** so pinouts survive SD card removal/swaps and OTA flashes, AND mirrored to `/device.txt` on the SD card.
+- **On-Site Discovery for Unknown Deployed Boards:**
+  - `POST /api/pin_scan` — scans safe GPIOs with OneWire and returns every pin where a DS18B20 probe responded + its live temperature.
+  - `POST /api/pin_test?pin=<gpio>&mode=blink|high|low` — non-blocking 1.5s test pulse on any safe GPIO to physically identify LEDs, relay, or buzzer.
+- **Cloud Uplink & Multi-Tenant Auth:**
+  - `POST /api/cloud_config?url=...&device_id=...&device_key=...` — configures Render URL, Device ID, and `X-Device-Key` without pulling the SD card (saved to NVS + `/cloud.txt`).
+  - `uploadToCloud()` POSTs rich telemetry (`deviceId`, `mac`, `fw`, `model`, `relay`, `uptime`, `thresholds`, `timestamp`, `sensors[]`) to `<cloudUrl>/api/telemetry` with `X-Device-Key`.
+- **Pull-OTA Remote Updates:**
+  - Checks `<cloudUrl>/api/firmware/latest?deviceId=..&model=..&fw=..&mac=..` ~30s after boot and every 6h (plus `POST /api/check_update`), verifies 32-char MD5, flashes, and reboots.
 
-| Repo | Role |
-|------|------|
-| **roomAlert-6W** (this) | ESP32 firmware |
-| **RT-Sense** | Flutter app (views data) |
-| **roomalert-2W-mini** | Cloudflare Worker + D1 (telemetry ingest + read) |
+## Allowed vs Reserved GPIOs
+- **Reserved bus pins (cannot be reassigned):** `5` (SD CS), `18/19/23` (SD SPI), `21/22` (I2C DS3231 RTC), `6–11` (internal flash), `34–39` (input-only).
+- **Allowed configurable pins:** `0, 2, 3, 4, 12, 13, 14, 15, 16, 17, 25, 26, 27, 32, 33`.
 
-Active branch for in-progress work: **`claude/adoring-mccarthy-7AfQ0`**.
+## Local API Surface (Basic Auth `admin`/`admin`)
+- `GET /api/status` — live temperatures, uptime, SD usage, relay, thresholds, offsets, and full `config` object.
+- `GET /api/device_config` / `POST /api/device_config` — read/update `sensors`, `sensor_pins`, `led_pins`, `relay_pin`, `relay_active_low`, `buzzer_pin`, `auto_update`, `reboot`.
+- `POST /api/cloud_config` — update `url`, `device_id`, `device_key`.
+- `POST /api/pin_scan` — scan GPIOs for DS18B20 probes.
+- `POST /api/pin_test` — blink/pulse a GPIO for 1.5s.
+- `POST /api/check_update` — trigger immediate remote OTA check.
+- `POST /api/relay`, `/api/buzzer`, `/api/thresholds`, `/api/rename`, `/api/offset`, `/api/log_interval`, `/api/sync_time`, `/api/wifi`, `/api/sd/clear`, `GET /api/sd/download`, `POST /api/reboot`, `POST /api/ota`.
 
-## Build / flash (Arduino IDE — no CLI in this repo)
-
-- Board: **ESP32 Dev Module** (install "esp32 by Espressif").
-- Libraries: `DallasTemperature`, `OneWire`, `RTClib`, `ESPAsyncWebServer`,
-  `ArduinoJson`. `Update`, `WiFi`, `HTTPClient`, `WiFiClientSecure`, `SD`, `SPI`
-  are built into the ESP32 core.
+## Compiling with Arduino CLI / Arduino IDE
+- Board: **ESP32 Dev Module** (`esp32:esp32:esp32`, tested on core `3.3.5`).
+- Recommended Partition Scheme for extra OTA headroom: **Minimal SPIFFS (1.9MB APP with OTA / 190KB SPIFFS)** (also compiles on default 1.3MB partition at 95% flash).
 - Keep `webpage.h` next to `mrichbiggerDevice.ino`.
-- **Verify (compile)** before flashing. There is no way to compile this in a
-  cloud agent env — it must be done in the IDE on a real machine.
-
-## Key config (top of `mrichbiggerDevice.ino`)
-
-```cpp
-#define NUM_SENSORS 6        // active ports for THIS variant (1..MAX_SENSORS=6)
-#define CLOUD_URL ""         // Worker URL; empty = cloud upload disabled
-#define CLOUD_DEVICE_ID "roomalert-6w-01"
-#define CLOUD_UPLOAD_INTERVAL_MS 60000UL
+```bash
+mkdir -p /tmp/ra_build/mrichbiggerDevice
+cp firmware/mrichbiggerDevice.ino firmware/webpage.h /tmp/ra_build/mrichbiggerDevice/
+arduino-cli compile --fqbn esp32:esp32:esp32 /tmp/ra_build/mrichbiggerDevice
 ```
-Change `NUM_SENSORS` (only) to build a 2W/5W/6W unit.
-
-## Hardware (locked in)
-
-- Sensors: DS18B20, one per GPIO — pins `{13, 14, 27, 16, 17, 4}`, 2.2 kΩ pull-ups,
-  twisted-pair + external 3-wire power (not parasitic).
-- Relay GPIO 33 (active-low), buzzer GPIO 32. Everything runs at 3.3 V
-  (ESP32 is NOT 5V-tolerant); 5 V rail feeds VIN + relay/buzzer.
-- LEDs on `{2, 3, 15, 26, 25, 12}` — note 2/3/12 are strapping/UART pins
-  (works, but not ideal for a final board revision).
-
-## API surface (served locally; all `/api/*` use Basic Auth `admin`/`admin`)
-
-`GET /api/status` → `{ time, uptime, sd, relay, ip, thresholds, offsets, ports:[...] }`
-where `ports[i] = { id, name, temp, conn }`. The app's Wi-Fi mode reads this.
-Other endpoints: `/api/relay`, `/api/buzzer`, `/api/thresholds`, `/api/rename`,
-`/api/offset`, `/api/wifi`, `/api/sd/download`, `/api/sd/clear`, `/api/reboot`,
-`/api/ota`.
-
-## Cloud upload (data contract — keep in sync with the Worker)
-
-`uploadToCloud()` POSTs to `CLOUD_URL` when connected to a router (STA):
-```json
-{ "deviceId": "...", "timestamp": "ISO8601",
-  "sensors": [ { "temp": 23.5, "conn": true }, ... ] }
-```
-Disconnected ports send `temp: null, conn: false`. Only `NUM_SENSORS` ports
-are sent. AP-only operation stays fully local (no upload).
-
-## Open / next steps
-
-- [ ] Compile in Arduino IDE — the cloud-upload code (and earlier OTA code)
-      were written without a compiler available here.
-- [ ] Set a real `CLOUD_URL` (the deployed Worker) before relying on cloud.
-- [ ] Flash and test on real hardware.
-- [ ] Consider moving `CLOUD_URL`/`deviceId` to SD config (like Wi-Fi creds)
-      so they're field-configurable without recompiling.

@@ -532,14 +532,18 @@
                     </div>
 
                     <div class="card">
-                        <h2>Display Preferences</h2>
-                        <p style="margin-bottom: 1.5rem;">Choose your preferred temperature unit. This is saved to your browser.</p>
+                        <h2>Preferences</h2>
+                        <p style="margin-bottom: 1.5rem;">Choose your preferred temperature unit and configure the device's logging interval.</p>
                         <div class="input-group">
                             <label>Temperature Unit</label>
                             <select id="unit-select" onchange="changeUnit(this.value)" style="width: 100%; padding: 0.75rem 1rem; background: var(--bg-base); border: 1px solid var(--border); color: var(--text-main); border-radius: 8px; font-size: 1rem;">
                                 <option value="C">Celsius (°C)</option>
                                 <option value="F">Fahrenheit (°F)</option>
                             </select>
+                        </div>
+                        <div class="input-group" style="margin-top: 1rem;">
+                            <label>Data Logging Interval (seconds)</label>
+                            <input type="number" id="log-interval-input" min="1" step="1" onchange="changeLogInterval(this.value)" style="width: 100%; padding: 0.75rem 1rem; background: var(--bg-base); border: 1px solid var(--border); color: var(--text-main); border-radius: 8px; font-size: 1rem;" />
                         </div>
                     </div>
                     </div>
@@ -570,6 +574,7 @@
         const PWD_MOCK = "admin123";
         const TOTAL_PORTS = 6;
         let currentUnit = localStorage.getItem('tempUnit') || 'C';
+        const pollInterval = 4000;
         let systemBootTime = Date.now() - (1000 * 60 * 60 * 24 * 3 + 1000 * 60 * 45); // Uptime mock
         
         // Mock State for 6 Ports
@@ -591,7 +596,7 @@
                 setTimeout(() => {
                     document.getElementById('login-screen').style.display = 'none';
                     document.getElementById('app').style.display = 'flex';
-                    // initialize unit toggle UI element
+                    // initialize preferences UI elements
                     document.getElementById('unit-select').value = currentUnit;
                     initDashboard();
                 }, 500);
@@ -647,12 +652,34 @@
         });
 
         function initDashboard() {
+            document.getElementById('unit-select').value = currentUnit;
+
             renderActiveSensors();
             renderAllPorts();
             drawMockChart();
             
             // Simulation loop to update temps
             setInterval(simulateTempFluctuations, 3000);
+
+            // Auto-sync time quietly on load
+            syncTime(true);
+        }
+
+        async function changeLogInterval(newVal) {
+            let secs = parseInt(newVal);
+            if (isNaN(secs) || secs < 1) return;
+            try {
+                const res = await fetch('/api/log_interval?val=' + secs, {
+                    method: 'POST',
+                    headers: {'Authorization': authHeader}
+                });
+                if (res.ok) {
+                    const data = await res.json();
+                    document.getElementById('log-interval-input').value = data.interval !== undefined ? data.interval : secs;
+                }
+            } catch(e) {
+                console.error("Failed to update log interval", e);
+            }
         }
 
         // --- Render Functions ---
@@ -830,16 +857,23 @@
             }
         }
         
-        async function syncTime() {
+        async function syncTime(quiet = false) {
             const unixTime = Math.floor(Date.now() / 1000);
+            const tzOffset = -new Date().getTimezoneOffset() * 60; // in seconds
             try {
                 const res = await fetch('/api/sync_time', {
                     method: 'POST',
                     headers: {'Authorization': authHeader, 'Content-Type': 'application/json'},
-                    body: JSON.stringify({unixtime: unixTime})
+                    body: JSON.stringify({unixtime: unixTime, tz_offset: tzOffset})
                 });
-                if(res.ok) alert("Hub RTC synchronized with browser time!");
-            } catch(e) { alert("Failed to sync time."); }
+                if(res.ok) {
+                    if (!quiet) alert("Hub RTC synchronized with browser time!");
+                } else {
+                    if (!quiet) alert("Failed to sync time.");
+                }
+            } catch(e) {
+                if (!quiet) alert("Failed to sync time.");
+            }
         }
 
         async function downloadData() {

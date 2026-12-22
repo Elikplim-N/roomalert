@@ -256,13 +256,17 @@ const char dashboard_html[] PROGMEM = R"=====(
                         <button onclick="updateCreds()">Update Password</button>
                     </div>
                     <div class="card">
-                        <h2>Display Preferences</h2>
+                        <h2>Preferences</h2>
                         <div class="input-group">
                             <label>Temperature Unit</label>
                             <select id="unit-select" onchange="changeUnit(this.value)" style="width: 100%; padding: 0.75rem 1rem; background: var(--bg-base); border: 1px solid var(--border); color: var(--text-main); border-radius: 8px; font-size: 1rem;">
                                 <option value="C">Celsius (°C)</option>
                                 <option value="F">Fahrenheit (°F)</option>
                             </select>
+                        </div>
+                        <div class="input-group" style="margin-top: 1rem;">
+                            <label>Data Logging Interval (seconds)</label>
+                            <input type="number" id="log-interval-input" min="1" step="1" onchange="changeLogInterval(this.value)" style="width: 100%; padding: 0.75rem 1rem; background: var(--bg-base); border: 1px solid var(--border); color: var(--text-main); border-radius: 8px; font-size: 1rem;" />
                         </div>
                     </div>
                     <div class="card">
@@ -300,6 +304,8 @@ const char dashboard_html[] PROGMEM = R"=====(
     let authHeader = "";
     let ports = [];
     let currentUnit = localStorage.getItem('tempUnit') || 'C';
+    const pollInterval = 4000;
+    let fetchIntervalId = null;
     let isFetching = false; // LOCK: Prevents multiple simultaneous requests
 
     function convertTemp(tC) {
@@ -318,6 +324,15 @@ const char dashboard_html[] PROGMEM = R"=====(
         renderActiveSensors();
         renderAllPorts();
         updateAnalyticsFromPorts();
+    }
+
+    async function changeLogInterval(newVal) {
+        let secs = parseInt(newVal);
+        if (isNaN(secs) || secs < 1) return;
+        const data = await apiCall('/api/log_interval?val=' + secs, 'POST');
+        if (data && data.status === 'ok') {
+            document.getElementById('log-interval-input').value = data.interval !== undefined ? data.interval : secs;
+        }
     }
 
     document.getElementById('login-form').addEventListener('submit', async (e) => {
@@ -396,11 +411,15 @@ const char dashboard_html[] PROGMEM = R"=====(
             });
         });
 
+        // Initialize Preferences elements
+        document.getElementById('unit-select').value = currentUnit;
+
         setInterval(() => { 
             document.getElementById('clock').innerText = new Date().toLocaleTimeString(); 
         }, 1000);
         fetchStatus();
-        setInterval(fetchStatus, 4000); // Increased to 4s for stability
+        fetchIntervalId = setInterval(fetchStatus, pollInterval);
+        syncTime(true); // Auto-sync time quietly on load
     }
 
         function renderActiveSensors() {
@@ -490,6 +509,12 @@ const char dashboard_html[] PROGMEM = R"=====(
             }
             if(data.ip) {
                 document.getElementById('local-ip').innerText = data.ip;
+            }
+            if (data.logInterval !== undefined) {
+                const logInput = document.getElementById('log-interval-input');
+                if (logInput && document.activeElement !== logInput) {
+                    logInput.value = data.logInterval;
+                }
             }
             
             if (data.thresholds) {
@@ -623,15 +648,23 @@ const char dashboard_html[] PROGMEM = R"=====(
             } catch(e) { alert('Network error. Is the Hub connected?'); }
         }
 
-        async function syncTime() {
+        async function syncTime(quiet = false) {
             try {
+                const utcEpoch = Math.floor(Date.now() / 1000);
+                const tzOffset = -new Date().getTimezoneOffset() * 60; // in seconds
                 const res = await fetch('/api/sync_time', {
                     method: 'POST',
                     headers: {'Authorization': authHeader, 'Content-Type': 'application/json'},
-                    body: JSON.stringify({unixtime: Math.floor(Date.now() / 1000)})
+                    body: JSON.stringify({unixtime: utcEpoch, tz_offset: tzOffset})
                 });
-                if (res.ok) alert('Hub clock synchronized!');
-            } catch(e) { alert('Sync failed.'); }
+                if (res.ok) {
+                    if (!quiet) alert('Hub clock synchronized!');
+                } else {
+                    if (!quiet) alert('Sync failed.');
+                }
+            } catch(e) {
+                if (!quiet) alert('Sync failed.');
+            }
         }
 
         async function rebootHub() {

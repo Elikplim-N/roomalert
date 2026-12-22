@@ -1,66 +1,25 @@
-# RT-Sense (T-Sense app) — agent handoff
+# T-Sense Flutter App (`app/`) — Agent Guide
 
-Flutter dashboard app for the **RoomAlert** temperature-monitoring fleet.
-One Dart codebase targets Android, iOS, desktop, and web.
+Cross-platform Flutter dashboard and field-commissioning app for **RoomAlert** (`Android`, `iOS`, `Web`, `Desktop`).
 
-> This repo was consolidated onto Flutter. The old React/Vite/Tauri/Capacitor
-> stack and a redundant single-sensor `esp32_gateway.ino` were **deleted** —
-> do not reintroduce them.
+## Connection Modes (`lib/gateway_provider.dart`)
+1. **Direct LAN / AP Mode (`ConnectionMode.lan`)** — polls `GET http://<ip>/api/status` with Basic Auth (`admin`/`admin`). Used for local monitoring, relay/buzzer control, calibration, SD management, **Hardware Pin Configuration**, **Probe Auto-Scanning**, **Pin Testing**, and **Render Cloud Uplink Provisioning**.
+2. **Render Cloud Mode (`ConnectionMode.cloud`)** — signs in via `POST <renderUrl>/api/auth/login` (JWT), lists company devices (`GET /api/devices`), and polls `GET /api/telemetry?deviceId=<id>&limit=50`.
 
-## The fleet (3 repos)
-
-| Repo | Role |
-|------|------|
-| **RT-Sense** (this) | Flutter app — views sensor data |
-| **roomAlert-6W** | ESP32 firmware — reads 1–6 DS18B20 sensors, serves local API, uploads to cloud |
-| **roomalert-2W-mini** | Cloudflare Worker + D1 — receives & serves telemetry |
-
-Active branch for in-progress work: **`claude/adoring-mccarthy-7AfQ0`**.
-
-## How the app gets data (3 modes, see `lib/gateway_provider.dart`)
-
-1. **Simulated** — fake values, no hardware. Choose 1–6 ports.
-2. **ESP32 Wi-Fi** — `GET http://<device-ip>/api/status` with HTTP Basic Auth
-   (default `admin`/`admin`). Parses the `ports[]` array.
-3. **Cloud** — `GET <workerUrl>/api/telemetry?deviceId=<id>&limit=50`.
-
-## Data contract (DO NOT break — shared across all 3 repos)
-
-Device local API `GET /api/status` returns (among other fields):
-```json
-{ "ports": [ { "id": 1, "name": "Zone 1", "temp": 23.5, "conn": true } ] }
-```
-
-Worker read API `GET /api/telemetry?deviceId=X` returns:
-```json
-{ "deviceId": "X", "count": 1,
-  "readings": [
-    { "timestamp": "...", "sensors": [ { "port": 1, "temp": 23.5, "conn": true } ] }
-  ] }
-```
-`temp` is `null` and `conn` is `false` for a disconnected port. A unit reports
-1–6 ports (the firmware `NUM_SENSORS` constant). `maxSensors = 6` everywhere.
-
-## Layout
-
-- `lib/gateway_provider.dart` — state + the 3 connection/polling modes.
-- `lib/main.dart` — UI: sensor grid, per-zone trend chart, settings modal.
+## Key Files
+- `lib/gateway_provider.dart` — state management, LAN/Cloud pollers, `DeviceHardwareConfig`, `ScannedProbe`, `CloudDeviceSummary`, and all ESP32/Render API calls.
+- `lib/hardware_config_card.dart` — three dedicated Settings cards:
+  - `RenderCloudMonitorCard`: switch between Local LAN & Render Cloud monitoring, sign in, pick company device.
+  - `HardwarePinConfigCard`: 1-tap board presets (`2W Mini`, `2W Classic`, `5W`, `6W Standard`, `6W Legacy`), **Auto-Scan Probes**, **Pin Tester**, per-zone probe/LED GPIO dropdowns, relay GPIO + active-LOW/HIGH polarity, buzzer GPIO, duplicate-pin guard, OTA check, and **Save Pins & Reboot Board**.
+  - `CloudUplinkCard`: push Render URL, Device ID, and `X-Device-Key` to the ESP32 over local Wi-Fi.
+- `lib/main.dart` — main dashboard, charts, alerts, settings views, and login screen.
+- `test/hardware_config_test.dart` — unit tests for hardware config & cloud device parsing.
 
 ## Commands
-
-```sh
-flutter pub get        # install deps
-flutter analyze        # static analysis — RUN THIS (was not run in the cloud env)
-flutter run -d chrome  # run in browser (or -d <device>)
-flutter test           # if/when tests are added (none yet)
+```bash
+cd app
+flutter pub get
+flutter analyze
+flutter test
+flutter run -d chrome   # or target device
 ```
-
-## Open / next steps
-
-- [ ] Run `flutter analyze` and fix anything — code was written without a local
-      Flutter toolchain available, so it has not been analyzer-verified.
-- [ ] Manually test each mode: Simulated (no setup), then Wi-Fi, then Cloud.
-- [ ] Cloud mode needs the Worker deployed and the device uploading — set the
-      same Worker URL + `deviceId` here and in the firmware.
-- [ ] No automated tests yet — consider widget tests for the provider parsing.
-- [ ] Settings are not persisted across launches (add `shared_preferences`).
