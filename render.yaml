@@ -21,6 +21,9 @@ services:
         generateValue: true
       - key: ALLOW_UNCLAIMED_INGEST
         value: "false"
+      # Set to e.g. "90" to delete readings older than that many days (0 = keep forever).
+      - key: TELEMETRY_RETENTION_DAYS
+        value: "0"
 
 databases:
   - name: roomalert-db

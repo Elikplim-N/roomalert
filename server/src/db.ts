@@ -1,4 +1,5 @@
-import { Pool } from 'pg';
+import pg from 'pg';
+import type { PoolConfig } from 'pg';
 import type { DatabaseSync as SqliteDatabaseSync } from 'node:sqlite';
 
 export interface DbClient {
@@ -12,6 +13,8 @@ export interface DbClient {
     params?: unknown[],
   ): Promise<T | null>;
   exec(sql: string): Promise<void>;
+  /** Column names of a table (used by additive migrations). */
+  columns(table: string): Promise<string[]>;
   close(): Promise<void>;
 }
 
@@ -76,6 +79,7 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_alerts_company_ack ON alerts (company_id, acknowledged, id)`,
+  `CREATE INDEX IF NOT EXISTS idx_alerts_device_open ON alerts (device_id, port, threshold_type, acknowledged)`,
   `CREATE TABLE IF NOT EXISTS firmware_releases (
     id SERIAL PRIMARY KEY,
     version TEXT NOT NULL UNIQUE,
@@ -89,6 +93,67 @@ const SCHEMA_STATEMENTS = [
     created_at TEXT NOT NULL
   )`,
 ];
+
+/**
+ * Additive, idempotent column migrations for databases created by older
+ * releases. CREATE TABLE IF NOT EXISTS never alters an existing table, so new
+ * columns are appended here (both dialects support ALTER TABLE ... ADD COLUMN).
+ */
+const COLUMN_MIGRATIONS: Array<{ table: string; column: string; ddl: string }> = [
+  { table: 'companies', column: 'offline_alert_minutes', ddl: 'INTEGER NOT NULL DEFAULT 15' },
+  { table: 'devices', column: 'last_sensors_json', ddl: 'TEXT' },
+  { table: 'devices', column: 'last_reading_at', ddl: 'TEXT' },
+  { table: 'devices', column: 'rssi', ddl: 'INTEGER' },
+  { table: 'devices', column: 'last_ip', ddl: "TEXT NOT NULL DEFAULT ''" },
+  { table: 'alerts', column: 'resolved_at', ddl: 'TEXT' },
+];
+
+const POST_MIGRATION_STATEMENTS = [
+  `CREATE INDEX IF NOT EXISTS idx_telemetry_device_created ON telemetry_logs (device_id, created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_telemetry_created ON telemetry_logs (created_at)`,
+];
+
+/**
+ * Decide whether to use TLS for a Postgres URL.
+ *  - DATABASE_SSL=true|require / false|disable always wins.
+ *  - sslmode=disable in the URL disables it; any other sslmode enables it.
+ *  - Render *external* hostnames (*.render.com) need TLS.
+ *  - Localhost and Render *internal* hostnames (dpg-xxxx-a, no dots) work
+ *    without it; everything else defaults to TLS in production.
+ * createDb() also retries with the opposite setting if the server says the
+ * first choice is unsupported, so a wrong guess never takes the service down.
+ */
+export function resolvePgSsl(connectionString: string, env: NodeJS.ProcessEnv = process.env): boolean {
+  const flag = (env.DATABASE_SSL || '').trim().toLowerCase();
+  if (['true', '1', 'require', 'on'].includes(flag)) return true;
+  if (['false', '0', 'disable', 'off'].includes(flag)) return false;
+  let host = '';
+  let sslmode = '';
+  try {
+    const u = new URL(connectionString);
+    host = u.hostname;
+    sslmode = (u.searchParams.get('sslmode') || '').toLowerCase();
+  } catch {
+    /* not a URL — fall through */
+  }
+  if (sslmode) return sslmode !== 'disable';
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1') return false;
+  if (host.endsWith('.render.com')) return true;
+  if (host && !host.includes('.')) return false; // Render private network host
+  return env.NODE_ENV === 'production';
+}
+
+function stripSslMode(connectionString: string): string {
+  // pg >= 8 maps sslmode=require to full verification, which rejects Render's
+  // certificates; we pass an explicit ssl object instead.
+  try {
+    const u = new URL(connectionString);
+    u.searchParams.delete('sslmode');
+    return u.toString();
+  } catch {
+    return connectionString;
+  }
+}
 
 function adaptSqlForSqlite(sql: string): string {
   return sql
@@ -110,16 +175,24 @@ function normalizeSqliteParams(params: unknown[]): (string | number | Uint8Array
 
 class PostgresClient implements DbClient {
   readonly dialect = 'postgres' as const;
-  private pool: Pool;
+  private pool: pg.Pool;
 
-  constructor(connectionString: string) {
-    const needsSsl =
-      process.env.DATABASE_SSL === 'true' ||
-      connectionString.includes('render.com') ||
-      process.env.NODE_ENV === 'production';
-    this.pool = new Pool({
-      connectionString,
-      ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
+  constructor(connectionString: string, useSsl: boolean) {
+    const config: PoolConfig = {
+      connectionString: stripSslMode(connectionString),
+      ssl: useSsl ? { rejectUnauthorized: false } : false,
+      // Render's free Postgres allows ~97 connections; keep headroom for
+      // redeploy overlap (old + new instance briefly run side by side).
+      max: Math.max(2, parseInt(process.env.PG_POOL_MAX || '10', 10) || 10),
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+      keepAlive: true,
+    };
+    this.pool = new pg.Pool(config);
+    // An idle client can be dropped by the server (restart / failover). Without
+    // this listener the 'error' event would crash the whole Node process.
+    this.pool.on('error', (err) => {
+      console.error('[db] idle Postgres client error (will reconnect):', err.message);
     });
   }
 
@@ -141,6 +214,14 @@ class PostgresClient implements DbClient {
 
   async exec(sql: string): Promise<void> {
     await this.pool.query(sql);
+  }
+
+  async columns(table: string): Promise<string[]> {
+    const rows = await this.query<{ column_name: string }>(
+      'SELECT column_name FROM information_schema.columns WHERE table_name = $1',
+      [table],
+    );
+    return rows.map((r) => r.column_name);
   }
 
   async close(): Promise<void> {
@@ -184,8 +265,54 @@ class SqliteClient implements DbClient {
     this.db.exec(adaptSqlForSqlite(sql));
   }
 
+  async columns(table: string): Promise<string[]> {
+    if (!/^[a-z_]+$/.test(table)) throw new Error('invalid table name');
+    const rows = this.db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    return rows.map((r) => String(r.name));
+  }
+
   async close(): Promise<void> {
     this.db.close();
+  }
+}
+
+async function connectPostgres(url: string): Promise<DbClient> {
+  const preferred = resolvePgSsl(url);
+  let client = new PostgresClient(url, preferred);
+  try {
+    await client.query('SELECT 1');
+    return client;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Wrong TLS guess: retry once with the opposite setting.
+    const sslUnsupported = /does not support SSL/i.test(msg);
+    const sslRequired = /SSL\/TLS required|no encryption|pg_hba\.conf.*(SSL off|no encryption)/i.test(msg);
+    if ((preferred && sslUnsupported) || (!preferred && sslRequired)) {
+      console.warn(`[db] Postgres TLS=${preferred} rejected (${msg}); retrying with TLS=${!preferred}`);
+      await client.close().catch(() => undefined);
+      client = new PostgresClient(url, !preferred);
+      await client.query('SELECT 1');
+      return client;
+    }
+    await client.close().catch(() => undefined);
+    throw err;
+  }
+}
+
+export async function migrate(client: DbClient): Promise<void> {
+  for (const ddl of SCHEMA_STATEMENTS) {
+    await client.exec(ddl);
+  }
+  const cache = new Map<string, string[]>();
+  for (const m of COLUMN_MIGRATIONS) {
+    if (!cache.has(m.table)) cache.set(m.table, await client.columns(m.table));
+    if (!cache.get(m.table)!.includes(m.column)) {
+      await client.exec(`ALTER TABLE ${m.table} ADD COLUMN ${m.column} ${m.ddl}`);
+      cache.get(m.table)!.push(m.column);
+    }
+  }
+  for (const ddl of POST_MIGRATION_STATEMENTS) {
+    await client.exec(ddl);
   }
 }
 
@@ -197,7 +324,7 @@ export async function createDb(options?: {
   let client: DbClient;
 
   if (url) {
-    client = new PostgresClient(url);
+    client = await connectPostgres(url);
   } else {
     const sqliteMod = await import('node:sqlite');
     const path = options?.sqlitePath ?? process.env.SQLITE_PATH ?? './roomalert-local.sqlite';
@@ -205,9 +332,6 @@ export async function createDb(options?: {
     client = new SqliteClient(rawDb);
   }
 
-  for (const ddl of SCHEMA_STATEMENTS) {
-    await client.exec(ddl);
-  }
-
+  await migrate(client);
   return client;
 }

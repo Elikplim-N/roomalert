@@ -40,22 +40,24 @@
           <input type="email" id="setup-email" placeholder="admin@company.com" required />
         </label>
         <label>
-          <span>Password (min 6 chars)</span>
-          <input type="password" id="setup-password" minlength="6" required />
+          <span>Password (min 8 chars)</span>
+          <input type="password" id="setup-password" minlength="8" autocomplete="new-password" required />
         </label>
         <div id="setup-error" class="error-msg hidden"></div>
         <button type="submit" class="btn btn-primary btn-full">Initialize Cloud Platform</button>
       </form>
 
+      <div id="auth-status" class="info-banner hidden" role="status"></div>
+
       <!-- Login form -->
       <form id="login-form" class="form-stack hidden">
         <label>
           <span>Email Address</span>
-          <input type="email" id="login-email" placeholder="you@company.com" required />
+          <input type="email" id="login-email" autocomplete="username" placeholder="you@company.com" required />
         </label>
         <label>
           <span>Password</span>
-          <input type="password" id="login-password" required />
+          <input type="password" id="login-password" autocomplete="current-password" required />
         </label>
         <div id="login-error" class="error-msg hidden"></div>
         <button type="submit" class="btn btn-primary btn-full">Sign In</button>
@@ -99,6 +101,7 @@
           <div class="user-name" id="user-name">—</div>
           <div class="user-meta" id="user-meta">—</div>
         </div>
+        <button id="open-password-btn" class="btn btn-ghost btn-full" style="margin-bottom:8px;">Change Password</button>
         <button id="logout-btn" class="btn btn-ghost btn-full">Sign Out</button>
       </div>
     </aside>
@@ -110,6 +113,7 @@
           <p id="page-subtitle" class="muted">Real-time multi-site temperature monitoring</p>
         </div>
         <div class="topbar-actions">
+          <span id="last-refresh" class="muted small" role="status"></span>
           <button id="refresh-btn" class="btn btn-secondary">Refresh</button>
           <button id="open-register-device-btn" class="btn btn-primary">+ Register Device</button>
         </div>
@@ -127,7 +131,7 @@
             <div class="kpi-value text-success" id="kpi-online">0</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">Open Alerts</div>
+            <div class="kpi-label">Alerts to Review</div>
             <div class="kpi-value text-danger" id="kpi-alerts">0</div>
           </div>
           <div class="kpi-card">
@@ -147,7 +151,7 @@
       <section id="tab-alerts" class="tab-panel hidden">
         <div class="panel-card">
           <div class="panel-header">
-            <h3>Temperature Breach Alerts</h3>
+            <h3>Temperature &amp; Offline Alerts</h3>
             <label class="inline-check">
               <input type="checkbox" id="alerts-open-only" checked />
               <span>Unacknowledged only</span>
@@ -191,7 +195,7 @@
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Company</th><th>Plan</th><th>Devices</th><th>Users</th></tr>
+                  <tr><th>Company</th><th>Plan</th><th>Devices</th><th>Users</th><th>Offline alert after</th></tr>
                 </thead>
                 <tbody id="companies-tbody"></tbody>
               </table>
@@ -206,18 +210,18 @@
               <select id="new-user-company" required></select>
               <input type="text" id="new-user-name" placeholder="Full Name" required />
               <input type="email" id="new-user-email" placeholder="user@client.com" required />
-              <input type="password" id="new-user-password" placeholder="Password (min 6)" minlength="6" required />
+              <input type="password" id="new-user-password" placeholder="Password (min 8)" minlength="8" autocomplete="new-password" required />
               <select id="new-user-role">
                 <option value="viewer">Viewer (Read-only)</option>
                 <option value="company_admin">Company Admin</option>
-                <option value="superadmin">Superadmin</option>
+                <option value="superadmin" id="role-superadmin">Superadmin</option>
               </select>
               <button type="submit" class="btn btn-primary">Create User</button>
             </form>
             <div class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>Name</th><th>Email</th><th>Company</th><th>Role</th></tr>
+                  <tr><th>Name</th><th>Email</th><th>Company</th><th>Role</th><th></th></tr>
                 </thead>
                 <tbody id="users-tbody"></tbody>
               </table>
@@ -240,7 +244,7 @@
             <form id="upload-fw-form" class="form-stack">
               <label>
                 <span>Version (SemVer)</span>
-                <input type="text" id="fw-version" placeholder="e.g. 1.2.1" required />
+                <input type="text" id="fw-version" placeholder="e.g. 1.3.1" required />
               </label>
               <label>
                 <span>Target Model</span>
@@ -287,8 +291,8 @@
   <div id="register-modal" class="modal hidden">
     <div class="modal-card">
       <div class="modal-header">
-        <h3>Register RoomAlert Device</h3>
-        <button class="icon-btn" data-close-modal="register-modal">&times;</button>
+        <h3 id="reg-title">Register RoomAlert Device</h3>
+        <button class="icon-btn" aria-label="Close" data-close-modal="register-modal">&times;</button>
       </div>
       <form id="register-device-form" class="form-stack">
         <label id="reg-company-wrap">
@@ -310,7 +314,9 @@
         <label>
           <span>Probe Count</span>
           <select id="reg-sensors">
+            <option value="1">1 probe</option>
             <option value="2">2W (2 probes)</option>
+            <option value="3">3 probes</option>
             <option value="4">4W (4 probes)</option>
             <option value="5">5W (5 probes)</option>
             <option value="6" selected>6W (6 probes)</option>
@@ -322,22 +328,24 @@
 
       <div id="reg-success" class="hidden">
         <div class="success-banner">
-          <strong>Device Registered!</strong> Copy this secret key now and enter it in the T-Sense app under
-          <em>Settings &rarr; Cloud Uplink</em>. It will not be shown again.
+          <strong id="reg-success-title">Device Registered!</strong> Copy these three values into the T-Sense app
+          (<em>Settings &rarr; Cloud Uplink</em>) or the device's own <em>Setup</em> page. The secret key will not be
+          shown again.
         </div>
         <div class="copy-box">
           <div class="copy-label">Cloud Server URL</div>
-          <code id="reg-out-url"></code>
+          <div class="copy-row"><code id="reg-out-url"></code><button type="button" class="btn btn-secondary btn-sm" data-copy="reg-out-url">Copy</button></div>
         </div>
         <div class="copy-box">
           <div class="copy-label">Device ID</div>
-          <code id="reg-out-id"></code>
+          <div class="copy-row"><code id="reg-out-id"></code><button type="button" class="btn btn-secondary btn-sm" data-copy="reg-out-id">Copy</button></div>
         </div>
         <div class="copy-box">
           <div class="copy-label">Device Secret Key (X-Device-Key)</div>
-          <code id="reg-out-key"></code>
+          <div class="copy-row"><code id="reg-out-key"></code><button type="button" class="btn btn-secondary btn-sm" data-copy="reg-out-key">Copy</button></div>
         </div>
-        <button class="btn btn-secondary btn-full" data-close-modal="register-modal">Done</button>
+        <button type="button" id="copy-all-btn" class="btn btn-primary btn-full" style="margin-bottom:8px;">Copy All Three</button>
+        <button type="button" class="btn btn-secondary btn-full" data-close-modal="register-modal">Done</button>
       </div>
     </div>
   </div>
@@ -350,13 +358,40 @@
           <h3 id="detail-title">Device Details</h3>
           <div id="detail-sub" class="muted small"></div>
         </div>
-        <button class="icon-btn" data-close-modal="detail-modal">&times;</button>
+        <button class="icon-btn" aria-label="Close" data-close-modal="detail-modal">&times;</button>
       </div>
       <div id="detail-sensors" class="sensor-strip"></div>
       <div class="chart-box">
-        <div class="chart-title">Recent Temperature History (Last 50 Readings)</div>
-        <div id="detail-chart"></div>
+        <div class="chart-head">
+          <div class="chart-title">Temperature by zone (&deg;C)</div>
+          <div class="range-row">
+            <div class="seg" role="group" aria-label="Time range">
+              <button type="button" data-range="24h" class="active">24 hours</button>
+              <button type="button" data-range="7d">7 days</button>
+              <button type="button" data-range="30d">30 days</button>
+              <button type="button" data-range="custom">Custom</button>
+            </div>
+            <span id="custom-range" class="custom-range hidden">
+              <input type="date" id="range-from" aria-label="From date" />
+              <span class="muted small">to</span>
+              <input type="date" id="range-to" aria-label="To date" />
+            </span>
+            <button type="button" id="export-csv-btn" class="btn btn-secondary btn-sm">Download CSV</button>
+          </div>
+        </div>
+        <div id="detail-legend" class="legend"></div>
+        <div id="detail-chart" class="chart-area"></div>
+        <div id="detail-chart-note" class="muted small"></div>
+        <details id="detail-table-wrap" class="chart-table">
+          <summary>Show readings as a table</summary>
+          <div id="detail-table" class="table-wrap"></div>
+        </details>
       </div>
+      <form id="edit-device-form" class="inline-form hidden">
+        <input type="text" id="edit-name" aria-label="Device name" placeholder="Device name" maxlength="80" required />
+        <input type="text" id="edit-location" aria-label="Site / location" placeholder="Site / location" maxlength="120" />
+        <button type="submit" class="btn btn-secondary">Save Name</button>
+      </form>
       <div class="detail-footer">
         <div id="detail-meta" class="muted small"></div>
         <div class="detail-actions">
@@ -367,6 +402,24 @@
     </div>
   </div>
 
+  <!-- Modal: Change Password -->
+  <div id="password-modal" class="modal hidden">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3>Change Password</h3>
+        <button class="icon-btn" aria-label="Close" data-close-modal="password-modal">&times;</button>
+      </div>
+      <form id="password-form" class="form-stack">
+        <label><span>Current password</span><input type="password" id="pw-current" autocomplete="current-password" required /></label>
+        <label><span>New password (min 8 chars)</span><input type="password" id="pw-new" minlength="8" autocomplete="new-password" required /></label>
+        <label><span>Repeat new password</span><input type="password" id="pw-confirm" minlength="8" autocomplete="new-password" required /></label>
+        <div id="pw-error" class="error-msg hidden"></div>
+        <button type="submit" class="btn btn-primary btn-full">Update Password</button>
+      </form>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>
 </html>

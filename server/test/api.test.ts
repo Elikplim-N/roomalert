@@ -1,7 +1,8 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import request from 'supertest';
 import crypto from 'node:crypto';
-import { createDb, type DbClient } from '../src/db.js';
+import { type DbClient } from '../src/db.js';
+import { createTestDb } from './helpers.js';
 import { createApp } from '../src/app.js';
 
 describe('RoomAlert Render Cloud Multi-Tenant API', () => {
@@ -10,7 +11,7 @@ describe('RoomAlert Render Cloud Multi-Tenant API', () => {
 
   beforeEach(async () => {
     process.env.ALLOW_UNCLAIMED_INGEST = 'false';
-    db = await createDb({ sqlitePath: ':memory:' });
+    db = await createTestDb();
     app = createApp(db);
   });
 
@@ -145,7 +146,8 @@ describe('RoomAlert Render Cloud Multi-Tenant API', () => {
     expect(ackRes.status).toBe(200);
 
     // 8. OTA Firmware release upload + ESP32 /api/firmware/latest + binary download
-    const fakeBin = Buffer.from('ESP32-FIRMWARE-BINARY-DATA-v1.3.0');
+    // Minimal stand-in for an ESP32 app image: 0xE9 magic byte + padding.
+    const fakeBin = Buffer.concat([Buffer.from([0xe9]), Buffer.from('ESP32-FIRMWARE-BINARY-DATA-v1.3.0'), Buffer.alloc(2048, 0xff)]);
     const expectedMd5 = crypto.createHash('md5').update(fakeBin).digest('hex');
 
     const uploadRes = await request(app)
