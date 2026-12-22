@@ -1,8 +1,12 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import 'package:fl_chart/fl_chart.dart';
 import 'gateway_provider.dart';
 import 'hardware_config_card.dart';
+import 'cloud_views.dart';
+import 'login_screen.dart';
 
 void main() {
   runApp(
@@ -44,6 +48,9 @@ class TSenseApp extends StatelessWidget {
         ),
         colorScheme: const ColorScheme.light(
           primary: accentColor,
+          secondaryContainer: Color(0xFFD1FAE5),
+          onSecondaryContainer: Color(0xFF065F46),
+          outline: Color(0xFFCBD5E1),
           surface: cardColor,
           background: bgColor,
         ),
@@ -58,8 +65,6 @@ class TSenseApp extends StatelessWidget {
   }
 }
 
-enum UserRole { none, admin, customer }
-
 class DashboardScreen extends StatefulWidget {
   const DashboardScreen({super.key});
 
@@ -69,46 +74,28 @@ class DashboardScreen extends StatefulWidget {
 
 class _DashboardScreenState extends State<DashboardScreen> {
   int _activeNavIndex = 0; // 0: Dashboard, 1: Devices, 2: Alerts, 3: Settings
-  UserRole _role = UserRole.none;
+
+  void _logout(GatewayProvider gateway) {
+    setState(() => _activeNavIndex = 0);
+    gateway.signOut();
+  }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
       body: Consumer<GatewayProvider>(
         builder: (context, gateway, _) {
-          if (_role == UserRole.none) {
-            return _LoginScreen(onLogin: (role) {
-              setState(() {
-                _role = role;
-              });
-              if (gateway.state == GatewayState.disconnected) {
-                gateway.connect();
-              }
-            });
+          if (!gateway.ready) {
+            return const Center(child: CircularProgressIndicator());
           }
-
-          if (_role == UserRole.customer) {
-            return _CustomerDashboard(
-              onLogout: () {
-                setState(() {
-                  _role = UserRole.none;
-                  _activeNavIndex = 0;
-                });
-                gateway.disconnect();
-              },
+          if (gateway.session == SessionKind.none) {
+            return LoginScreen(
+              // Technicians are here to commission a board: open Settings first.
+              onTechnicianConnected: () => setState(() => _activeNavIndex = 3),
             );
           }
-
-          if (gateway.state == GatewayState.disconnected) {
-            return _DisconnectedView(
-              onConnect: () => _showSettingsModal(context),
-              onLogout: () {
-                setState(() {
-                  _role = UserRole.none;
-                  _activeNavIndex = 0;
-                });
-              },
-            );
+          if (gateway.session == SessionKind.cloud && !gateway.isCloudAdmin) {
+            return _CustomerDashboard(onLogout: () => _logout(gateway));
           }
 
           return LayoutBuilder(
@@ -134,13 +121,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
                           child: SingleChildScrollView(
                             physics: const BouncingScrollPhysics(),
                             padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-                            child: _activeNavIndex == 0
-                                ? _buildDashboardView(gateway, isDesktop, isTablet)
-                                : _activeNavIndex == 1
-                                    ? _buildDevicesView(gateway)
-                                    : _activeNavIndex == 2
-                                        ? _buildAlertsView(gateway)
-                                        : _buildSettingsView(gateway),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                ConnectionBanner(gateway: gateway),
+                                if (_activeNavIndex < 2) DeviceSwitcherBar(gateway: gateway),
+                                switch (_activeNavIndex) {
+                                  0 => _buildDashboardView(gateway, isDesktop, isTablet),
+                                  1 => _buildDevicesView(gateway),
+                                  2 => gateway.isCloudMode
+                                      ? CloudAlertsView(gateway: gateway)
+                                      : _buildAlertsView(gateway),
+                                  _ => _buildSettingsView(gateway),
+                                },
+                              ],
+                            ),
                           ),
                         ),
                       ],
@@ -152,10 +147,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
           );
         },
       ),
-      bottomNavigationBar: LayoutBuilder(
-        builder: (context, constraints) {
-          if (constraints.maxWidth <= 950) {
-            return _buildMobileNavBar();
+      bottomNavigationBar: Consumer<GatewayProvider>(
+        builder: (context, gateway, _) {
+          final fullDashboard = gateway.session == SessionKind.technician ||
+              (gateway.session == SessionKind.cloud && gateway.isCloudAdmin);
+          if (fullDashboard && MediaQuery.sizeOf(context).width <= 950) {
+            return _buildMobileNavBar(gateway);
           }
           return const SizedBox.shrink();
         },
@@ -251,19 +248,25 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     _buildPulseIndicator(gateway),
                     const SizedBox(width: 8),
                     Text(
-                      gateway.state == GatewayState.connected ? 'LIVE TELEMETRY' : 'CONNECTING',
+                      switch (gateway.state) {
+                        GatewayState.connected => gateway.deviceOnline ? 'LIVE' : 'DEVICE OFFLINE',
+                        GatewayState.error => 'NO CONNECTION',
+                        _ => 'CONNECTING',
+                      },
                       style: TextStyle(
                         fontSize: 11,
                         fontWeight: FontWeight.bold,
                         letterSpacing: 0.5,
-                        color: gateway.state == GatewayState.connected ? successColor : warningColor,
+                        color: gateway.deviceOnline ? successColor : warningColor,
                       ),
                     ),
                   ],
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  gateway.isCloudMode ? 'Render Cloud Mode' : 'Direct LAN/AP Mode',
+                  gateway.isCloudMode
+                      ? (gateway.cloudCompany.isEmpty ? 'Cloud account' : gateway.cloudCompany)
+                      : 'Direct to board',
                   style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: Color(0xFF475569)),
                 ),
                 Padding(
@@ -321,7 +324,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
     );
   }
 
-  Widget _buildMobileNavBar() {
+  Widget _buildMobileNavBar(GatewayProvider gateway) {
     return Container(
       decoration: BoxDecoration(
         color: sidebarColor,
@@ -338,11 +341,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
         type: BottomNavigationBarType.fixed,
         selectedLabelStyle: const TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
         unselectedLabelStyle: const TextStyle(fontSize: 11),
-        items: const [
-          BottomNavigationBarItem(icon: Icon(Icons.dashboard), label: 'Dashboard'),
-          BottomNavigationBarItem(icon: Icon(Icons.lan), label: 'Devices'),
-          BottomNavigationBarItem(icon: Icon(Icons.notifications), label: 'Alerts'),
-          BottomNavigationBarItem(icon: Icon(Icons.settings), label: 'Settings'),
+        items: [
+          const BottomNavigationBarItem(icon: Icon(Icons.dashboard), label: 'Dashboard'),
+          const BottomNavigationBarItem(icon: Icon(Icons.lan), label: 'Devices'),
+          BottomNavigationBarItem(
+            icon: Badge(
+              isLabelVisible: gateway.isCloudMode && gateway.openCloudAlertCount > 0,
+              label: Text('${gateway.openCloudAlertCount}'),
+              child: const Icon(Icons.notifications),
+            ),
+            label: 'Alerts',
+          ),
+          const BottomNavigationBarItem(icon: Icon(Icons.settings), label: 'Settings'),
         ],
       ),
     );
@@ -352,7 +362,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
     final hasError = gateway.state == GatewayState.error;
     final connectedPorts = gateway.connectedCount;
     final totalPorts = gateway.ports.length;
-    
+    final healthy = gateway.deviceOnline &&
+        totalPorts > 0 &&
+        connectedPorts == totalPorts &&
+        !gateway.ports.any((p) => gateway.isOutOfRange(p.temp));
+
     return Container(
       height: 76,
       padding: const EdgeInsets.symmetric(horizontal: 24),
@@ -431,7 +445,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 decoration: BoxDecoration(
                   color: (hasError
                           ? dangerColor
-                          : (connectedPorts == totalPorts && totalPorts > 0)
+                          : healthy
                               ? successColor
                               : warningColor)
                       .withOpacity(0.08),
@@ -439,7 +453,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   border: Border.all(
                     color: (hasError
                             ? dangerColor
-                            : (connectedPorts == totalPorts && totalPorts > 0)
+                            : healthy
                                 ? successColor
                                 : warningColor)
                         .withOpacity(0.15),
@@ -453,7 +467,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                       decoration: BoxDecoration(
                         color: hasError
                             ? dangerColor
-                            : (connectedPorts == totalPorts && totalPorts > 0)
+                            : healthy
                                 ? successColor
                                 : warningColor,
                         shape: BoxShape.circle,
@@ -462,16 +476,16 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     const SizedBox(width: 8),
                     Text(
                       hasError
-                          ? 'SYSTEM FAULT'
-                          : (connectedPorts == totalPorts && totalPorts > 0)
+                          ? 'NO CONNECTION'
+                          : healthy
                               ? 'HEALTHY'
-                              : 'ATTENTION REQ.',
+                              : 'CHECK DEVICE',
                       style: TextStyle(
                         fontSize: 10,
                         fontWeight: FontWeight.bold,
                         color: hasError
                             ? dangerColor
-                            : (connectedPorts == totalPorts && totalPorts > 0)
+                            : healthy
                                 ? successColor
                                 : warningColor,
                         letterSpacing: 0.5,
@@ -483,22 +497,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
               const SizedBox(width: 12),
               
-              // Settings Trigger for Mobile/Tablet
-              if (!isDesktop)
-                IconButton(
-                  icon: const Icon(Icons.settings_outlined, color: Color(0xFF64748B)),
-                  onPressed: () => _showSettingsModal(context),
-                ),
               IconButton(
                 icon: const Icon(Icons.logout, color: Colors.redAccent),
                 tooltip: 'Log Out',
-                onPressed: () {
-                  setState(() {
-                    _role = UserRole.none;
-                    _activeNavIndex = 0;
-                  });
-                  gateway.disconnect();
-                },
+                onPressed: () => _logout(gateway),
               ),
             ],
           ),
@@ -548,10 +550,12 @@ class _DashboardScreenState extends State<DashboardScreen> {
               Expanded(
                 child: _buildQuickStatCard(
                   Icons.dns_outlined,
-                  'Gateway Node',
-                  'T-SENSE GW',
-                  'Uplink operational',
-                  warningColor,
+                  'Device',
+                  gateway.deviceOnline ? 'Online' : 'Offline',
+                  gateway.isCloudMode
+                      ? 'Last data ${timeAgo(gateway.selectedCloudDevice?.lastSeenAt)}'
+                      : (gateway.modelName.isEmpty ? gateway.ipAddress : gateway.modelName),
+                  gateway.deviceOnline ? successColor : warningColor,
                 ),
               ),
             ],
@@ -621,14 +625,22 @@ class _DashboardScreenState extends State<DashboardScreen> {
           style: TextStyle(color: Color(0xFF64748B), fontSize: 13),
         ),
         const SizedBox(height: 24),
+        if (gateway.isCloudMode)
+          const Padding(
+            padding: EdgeInsets.only(bottom: 16),
+            child: Text(
+              'Zone names are stored on the board. To rename one, connect with On-site setup.',
+              style: TextStyle(color: warningColor, fontSize: 13, fontWeight: FontWeight.w600),
+            ),
+          ),
         GridView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
-          gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-            crossAxisCount: 2,
+          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+            maxCrossAxisExtent: 420,
             crossAxisSpacing: 16,
             mainAxisSpacing: 16,
-            childAspectRatio: 1.35,
+            mainAxisExtent: 170,
           ),
           itemCount: gateway.ports.length,
           itemBuilder: (context, idx) => _PortRenameCard(
@@ -759,21 +771,40 @@ class _DashboardScreenState extends State<DashboardScreen> {
           style: TextStyle(color: Color(0xFF64748B), fontSize: 13),
         ),
         const SizedBox(height: 24),
-        _buildSettingsForm(gateway),
-        const SizedBox(height: 20),
-        RenderCloudMonitorCard(gateway: gateway),
-        const SizedBox(height: 20),
-        HardwarePinConfigCard(gateway: gateway),
-        const SizedBox(height: 20),
-        CloudUplinkCard(gateway: gateway),
-        const SizedBox(height: 20),
-        _buildAlarmRulesCard(gateway),
-        const SizedBox(height: 20),
-        _buildSDStorageCard(gateway),
-        const SizedBox(height: 20),
-        _buildCalibrationCard(gateway),
-        const SizedBox(height: 20),
-        _buildSystemUtilitiesCard(gateway),
+        if (gateway.isCloudMode) ...[
+          RenderCloudMonitorCard(gateway: gateway),
+          const SizedBox(height: 20),
+          Container(
+            padding: const EdgeInsets.all(20),
+            decoration: BoxDecoration(
+              color: cardColor,
+              borderRadius: BorderRadius.circular(20),
+              border: Border.all(color: glassBorder),
+            ),
+            child: const Text(
+              'Pins, alarm limits, calibration and Wi-Fi are stored on the board itself. '
+              'To change them, stand near the board and use On-site setup (log out, or switch to Local LAN above).',
+              style: TextStyle(fontSize: 13, color: Color(0xFF64748B)),
+            ),
+          ),
+        ] else ...[
+          // Commissioning steps first, in the order a technician does them.
+          HardwarePinConfigCard(gateway: gateway),
+          const SizedBox(height: 20),
+          CloudUplinkCard(gateway: gateway),
+          const SizedBox(height: 20),
+          _buildAlarmRulesCard(gateway),
+          const SizedBox(height: 20),
+          _buildCalibrationCard(gateway),
+          const SizedBox(height: 20),
+          _buildSystemUtilitiesCard(gateway),
+          const SizedBox(height: 20),
+          _buildSDStorageCard(gateway),
+          const SizedBox(height: 20),
+          _buildSettingsForm(gateway),
+          const SizedBox(height: 20),
+          RenderCloudMonitorCard(gateway: gateway),
+        ],
       ],
     );
   }
@@ -831,9 +862,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     ),
                     const SizedBox(height: 2),
                     Text(
-                      gateway.relayState
-                          ? 'Relay switch contacts are closed (powering load).'
-                          : 'Relay switch contacts are open (load disconnected).',
+                      gateway.isCloudMode
+                          ? 'Shown for information. Switch it on site.'
+                          : gateway.hardwareConfig.relayPin < 0
+                              ? 'This board has no relay configured.'
+                              : gateway.relayState
+                                  ? 'Relay switch contacts are closed (powering load).'
+                                  : 'Relay switch contacts are open (load disconnected).',
                       style: const TextStyle(fontSize: 11, color: Color(0xFF64748B)),
                     ),
                   ],
@@ -842,9 +877,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
               Switch.adaptive(
                 value: gateway.relayState,
                 activeColor: successColor,
-                onChanged: (val) {
-                  gateway.toggleRelay();
-                },
+                onChanged: gateway.isCloudMode || gateway.hardwareConfig.relayPin < 0
+                    ? null
+                    : (val) => reportAction(
+                          context,
+                          gateway.toggleRelay(),
+                          val ? 'Relay switched on' : 'Relay switched off',
+                        ),
               ),
             ],
           ),
@@ -884,12 +923,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   elevation: 0,
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
-                onPressed: () {
-                  gateway.testBuzzer();
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Sent Test Buzzer command to ESP32!'), behavior: SnackBarBehavior.floating),
-                  );
-                },
+                onPressed: () => reportAction(context, gateway.testBuzzer(), 'The buzzer should be sounding now'),
                 icon: const Icon(Icons.volume_up, size: 16),
                 label: const Text('Test Buzzer', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
               ),
@@ -905,19 +939,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text('Min Alarm Limit', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                        const Text('Min limit', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                         Text('${gateway.alarmMin.toStringAsFixed(1)}°C', style: const TextStyle(fontSize: 12, color: dangerColor, fontWeight: FontWeight.bold)),
                       ],
                     ),
                     Slider(
-                      value: gateway.alarmMin.clamp(-55.0, gateway.alarmMax - 1.0),
+                      value: gateway.alarmMin.clamp(-55.0, 125.0),
                       min: -55.0,
                       max: 125.0,
                       activeColor: dangerColor,
                       inactiveColor: const Color(0xFFE2E8F0),
-                      onChanged: (val) {
-                        gateway.saveAlarmRules(gateway.alarmMax, val);
-                      },
+                      divisions: 360,
+                      onChanged: (val) =>
+                          gateway.previewAlarmRules(gateway.alarmMax, val.clamp(-55.0, gateway.alarmMax - 1)),
+                      onChangeEnd: (_) => reportAction(
+                          context, gateway.saveAlarmRules(gateway.alarmMax, gateway.alarmMin), 'Alarm limits saved'),
                     ),
                   ],
                 ),
@@ -930,19 +966,21 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        const Text('Max Alarm Limit', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                        const Text('Max limit', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                         Text('${gateway.alarmMax.toStringAsFixed(1)}°C', style: const TextStyle(fontSize: 12, color: dangerColor, fontWeight: FontWeight.bold)),
                       ],
                     ),
                     Slider(
-                      value: gateway.alarmMax.clamp(gateway.alarmMin + 1.0, 125.0),
+                      value: gateway.alarmMax.clamp(-55.0, 125.0),
                       min: -55.0,
                       max: 125.0,
                       activeColor: dangerColor,
                       inactiveColor: const Color(0xFFE2E8F0),
-                      onChanged: (val) {
-                        gateway.saveAlarmRules(val, gateway.alarmMin);
-                      },
+                      divisions: 360,
+                      onChanged: (val) =>
+                          gateway.previewAlarmRules(val.clamp(gateway.alarmMin + 1, 125.0), gateway.alarmMin),
+                      onChangeEnd: (_) => reportAction(
+                          context, gateway.saveAlarmRules(gateway.alarmMax, gateway.alarmMin), 'Alarm limits saved'),
                     ),
                   ],
                 ),
@@ -951,7 +989,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
           ),
           const SizedBox(height: 12),
           Text(
-            'Buzzer sounds automatically if any online probe breaches these boundaries (Min: ${gateway.alarmMin}°C, Max: ${gateway.alarmMax}°C).',
+            'Buzzer sounds automatically if any online probe breaches these boundaries (Min: ${gateway.alarmMin.toStringAsFixed(1)}°C, Max: ${gateway.alarmMax.toStringAsFixed(1)}°C).',
             style: const TextStyle(fontSize: 11, fontStyle: FontStyle.italic, color: Color(0xFF94A3B8)),
           ),
         ],
@@ -981,8 +1019,10 @@ class _DashboardScreenState extends State<DashboardScreen> {
           const SizedBox(height: 2),
           const Text('View local SD log files capacity, system uptime status, and log exports.', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
           const SizedBox(height: 20),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            spacing: 24,
+            runSpacing: 12,
             children: [
               Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -1035,20 +1075,18 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     padding: const EdgeInsets.symmetric(vertical: 12),
                   ),
                   onPressed: () async {
+                    final link = 'http://${gateway.ipAddress}/api/sd/download';
+                    await Clipboard.setData(ClipboardData(text: link));
+                    if (!mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(
-                        content: Text('Telemetry CSV log is hosted at http://${gateway.ipAddress}/api/sd/download'),
-                        action: SnackBarAction(
-                          label: 'Copy IP',
-                          textColor: Colors.white,
-                          onPressed: () {},
-                        ),
+                      const SnackBar(
+                        content: Text('Download link copied. Paste it into your browser (user "admin", your board password).'),
                         behavior: SnackBarBehavior.floating,
                       ),
                     );
                   },
                   icon: const Icon(Icons.download, size: 16),
-                  label: const Text('Download CSV Log', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  label: const Text('Copy CSV Link', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                 ),
               ),
               const SizedBox(width: 16),
@@ -1064,26 +1102,23 @@ class _DashboardScreenState extends State<DashboardScreen> {
                     showDialog(
                       context: context,
                       builder: (ctx) => AlertDialog(
-                        title: const Text('Format SD Log Storage?'),
-                        content: const Text('Are you sure you want to format and clear all stored data records? This will delete all logged temperatures permanently.'),
+                        title: const Text('Clear SD Card Log?'),
+                        content: const Text('This permanently deletes every temperature logged on the SD card.'),
                         actions: [
                           TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
                           TextButton(
                             onPressed: () {
-                              gateway.clearSDLog();
                               Navigator.pop(ctx);
-                              ScaffoldMessenger.of(ctx).showSnackBar(
-                                const SnackBar(content: Text('SD Card storage formatted!'), behavior: SnackBarBehavior.floating),
-                              );
+                              reportAction(context, gateway.clearSDLog(), 'SD card log cleared');
                             },
-                            child: const Text('Format SD Log', style: TextStyle(color: dangerColor)),
+                            child: const Text('Clear SD Log', style: TextStyle(color: dangerColor)),
                           ),
                         ],
                       ),
                     );
                   },
                   icon: const Icon(Icons.delete_forever, size: 16),
-                  label: const Text('Format SD Log', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
+                  label: const Text('Clear SD Log', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                 ),
               ),
             ],
@@ -1164,12 +1199,7 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   elevation: 0,
                   shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
                 ),
-                onPressed: () {
-                  gateway.syncTime();
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('RTC synchronized with client local time!'), behavior: SnackBarBehavior.floating),
-                  );
-                },
+                onPressed: () => reportAction(context, gateway.syncTime(), 'Board clock set to this device\'s time'),
                 icon: const Icon(Icons.sync, size: 16),
                 label: const Text('Sync RTC Clock', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
               ),
@@ -1181,6 +1211,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
           const Text('Provide SSID and Password to connect the node to local network routers.', style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
           const SizedBox(height: 16),
           _WifiCredsForm(gateway: gateway),
+          const Divider(color: Color(0xFFE2E8F0), height: 32),
+          const Text('Board Password', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
+          const SizedBox(height: 4),
+          const Text('Replace the factory default "admin" so nobody else on the network can change settings.',
+              style: TextStyle(fontSize: 11, color: Color(0xFF64748B))),
+          const SizedBox(height: 16),
+          _BoardPasswordForm(gateway: gateway),
           const Divider(color: Color(0xFFE2E8F0), height: 32),
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -1213,11 +1250,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
                         TextButton(onPressed: () => Navigator.pop(ctx), child: const Text('Cancel')),
                         TextButton(
                           onPressed: () {
-                            gateway.rebootHub();
                             Navigator.pop(ctx);
-                            ScaffoldMessenger.of(ctx).showSnackBar(
-                              const SnackBar(content: Text('Hub reboot command transmitted!'), behavior: SnackBarBehavior.floating),
-                            );
+                            reportAction(context, gateway.rebootHub(), 'The board is rebooting');
                           },
                           child: const Text('Reboot Hub', style: TextStyle(color: dangerColor)),
                         ),
@@ -1300,11 +1334,11 @@ class _DashboardScreenState extends State<DashboardScreen> {
           GridView.builder(
             shrinkWrap: true,
             physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
-              crossAxisCount: 3,
+            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+              maxCrossAxisExtent: 170,
               crossAxisSpacing: 10,
               mainAxisSpacing: 10,
-              childAspectRatio: 1.45,
+              mainAxisExtent: 88,
             ),
             itemCount: gateway.ports.length,
             itemBuilder: (context, idx) {
@@ -1391,7 +1425,8 @@ class _DashboardScreenState extends State<DashboardScreen> {
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Column(
+              Expanded(
+                child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
@@ -1402,13 +1437,14 @@ class _DashboardScreenState extends State<DashboardScreen> {
                   const Text('Real-time DS18B20 micro-fluctuations', style: TextStyle(fontSize: 10, color: Color(0xFF64748B))),
                 ],
               ),
+              ),
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                 decoration: BoxDecoration(
                   color: accentColor.withOpacity(0.08),
                   borderRadius: BorderRadius.circular(10),
                 ),
-                child: const Text('Live Stream', style: TextStyle(fontSize: 10, color: accentColor, fontWeight: FontWeight.bold)),
+                child: Text(gateway.isCloudMode ? 'Last 50 readings' : 'Live', style: const TextStyle(fontSize: 10, color: accentColor, fontWeight: FontWeight.bold)),
               ),
             ],
           ),
@@ -1572,15 +1608,6 @@ class _DashboardScreenState extends State<DashboardScreen> {
         ));
       }
     }
-    // Static standard events for simulation flavor if none
-    if (list.isEmpty) {
-      list.add(AlertLogItem(
-        title: 'Signal Recovered',
-        time: '15m ago',
-        desc: 'Gateway Node uplink successfully fully established.',
-        type: 'success',
-      ));
-    }
     return list;
   }
 
@@ -1602,16 +1629,9 @@ class _DashboardScreenState extends State<DashboardScreen> {
 
           _field('Device IP Address', gateway.ipAddress, gateway.setIpAddress),
           const SizedBox(height: 12),
-          _field('Basic Auth Username', gateway.wifiUser, (v) => gateway.setWifiCredentials(v, gateway.wifiPass)),
+          _field('Board Password', gateway.wifiPass, (v) => gateway.setWifiCredentials(gateway.wifiUser, v), obscure: true),
           const SizedBox(height: 12),
-          _field('Basic Auth Password', gateway.wifiPass, (v) => gateway.setWifiCredentials(gateway.wifiUser, v), obscure: true),
-          const SizedBox(height: 12),
-          _field('Data Logging Interval (seconds)', gateway.logIntervalSecs.toString(), (v) {
-            final secs = int.tryParse(v);
-            if (secs != null && secs > 0) {
-              gateway.saveLogInterval(secs);
-            }
-          }),
+          _LogIntervalForm(gateway: gateway),
 
           const SizedBox(height: 32),
           SizedBox(
@@ -1624,15 +1644,13 @@ class _DashboardScreenState extends State<DashboardScreen> {
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
               ),
               onPressed: () {
-                gateway.connect();
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Connected to Gateway Source Protocol'),
-                    behavior: SnackBarBehavior.floating,
-                  ),
+                reportAction(
+                  context,
+                  gateway.connectTechnician(gateway.ipAddress, gateway.wifiPass),
+                  'Connected to the board',
                 );
               },
-              child: const Text('SAVE & APPLY CONNECT', style: TextStyle(fontWeight: FontWeight.bold)),
+              child: const Text('SAVE & RECONNECT', style: TextStyle(fontWeight: FontWeight.bold)),
             ),
           ),
         ],
@@ -1775,6 +1793,78 @@ class _LiveSettingFieldState extends State<_LiveSettingField> {
   }
 }
 
+class _LogIntervalForm extends StatefulWidget {
+  final GatewayProvider gateway;
+  const _LogIntervalForm({required this.gateway});
+
+  @override
+  State<_LogIntervalForm> createState() => _LogIntervalFormState();
+}
+
+class _LogIntervalFormState extends State<_LogIntervalForm> {
+  String? _edited;
+
+  @override
+  Widget build(BuildContext context) {
+    final secs = int.tryParse(_edited ?? '');
+    return Row(
+      children: [
+        Expanded(
+          child: _field('Data Logging Interval (seconds)', _edited ?? '${widget.gateway.logIntervalSecs}',
+              (v) => setState(() => _edited = v)),
+        ),
+        const SizedBox(width: 12),
+        OutlinedButton(
+          onPressed: secs == null || secs <= 0
+              ? null
+              : () async {
+                  await reportAction(context, widget.gateway.saveLogInterval(secs), 'Logging interval saved');
+                  if (mounted) setState(() => _edited = null);
+                },
+          child: const Text('Save'),
+        ),
+      ],
+    );
+  }
+}
+
+class _BoardPasswordForm extends StatefulWidget {
+  final GatewayProvider gateway;
+  const _BoardPasswordForm({required this.gateway});
+
+  @override
+  State<_BoardPasswordForm> createState() => _BoardPasswordFormState();
+}
+
+class _BoardPasswordFormState extends State<_BoardPasswordForm> {
+  String _password = '';
+
+  @override
+  Widget build(BuildContext context) {
+    final valid = _password.length >= 4 && _password.length <= 64;
+    return Row(
+      children: [
+        Expanded(
+          child: _field('New password (4 to 64 characters)', _password, (v) => setState(() => _password = v),
+              obscure: true),
+        ),
+        const SizedBox(width: 12),
+        OutlinedButton(
+          onPressed: !valid
+              ? null
+              : () async {
+                  FocusScope.of(context).unfocus();
+                  final done = widget.gateway.changeBoardPassword(_password);
+                  await reportAction(context, done, 'Board password changed. Write it down.');
+                  if (await done == null && mounted) setState(() => _password = '');
+                },
+          child: const Text('Change'),
+        ),
+      ],
+    );
+  }
+}
+
 class AlertLogItem {
   final String title;
   final String time;
@@ -1898,14 +1988,11 @@ class _PortRenameCardState extends State<_PortRenameCard> {
                 shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
                 elevation: 0,
               ),
-              onPressed: () {
+              onPressed: widget.gateway.isCloudMode ? null : () {
                 final newName = _controller.text.trim();
                 if (newName.isNotEmpty) {
-                  widget.gateway.renamePort(p.port, newName);
                   FocusScope.of(context).unfocus();
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text('Zone name updated to "$newName"')),
-                  );
+                  reportAction(context, widget.gateway.renamePort(p.port, newName), 'Zone renamed to "$newName"');
                 }
               },
               child: const Text('Save Name', style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold)),
@@ -2011,13 +2098,11 @@ class _CalibrationRowState extends State<_CalibrationRow> {
           onPressed: () {
             final val = double.tryParse(_controller.text);
             if (val != null) {
-              widget.gateway.saveOffset(p.port, val);
               FocusScope.of(context).unfocus();
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(
-                  content: Text('Port #${p.port} calibration offset saved to ${val > 0 ? "+" : ""}${val.toStringAsFixed(2)}°C!'),
-                  behavior: SnackBarBehavior.floating,
-                ),
+              reportAction(
+                context,
+                widget.gateway.saveOffset(p.port, val),
+                'Port #${p.port} offset saved: ${val > 0 ? "+" : ""}${val.toStringAsFixed(2)}°C',
               );
             } else {
               ScaffoldMessenger.of(context).showSnackBar(
@@ -2095,12 +2180,13 @@ class _WifiCredsFormState extends State<_WifiCredsForm> {
           ),
           onPressed: () {
             final ssid = _ssidController.text.trim();
-            final pass = _passController.text.trim();
+            final pass = _passController.text; // spaces are valid in Wi-Fi passwords
             if (ssid.isNotEmpty) {
-              widget.gateway.saveWifiConfig(ssid, pass);
               FocusScope.of(context).unfocus();
-              ScaffoldMessenger.of(context).showSnackBar(
-                SnackBar(content: Text('Saved network router configuration for SSID: $ssid!'), behavior: SnackBarBehavior.floating),
+              reportAction(
+                context,
+                widget.gateway.saveWifiConfig(ssid, pass),
+                'Saved. The board is rebooting and will join "$ssid".',
               );
               _ssidController.clear();
               _passController.clear();
@@ -2113,383 +2199,6 @@ class _WifiCredsFormState extends State<_WifiCredsForm> {
           child: const Text('Save Wi-Fi', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
         ),
       ],
-    );
-  }
-}
-
-// --- Disconnected / Connection Selection Modal ---
-
-class _DisconnectedView extends StatelessWidget {
-  final VoidCallback onConnect;
-  final VoidCallback onLogout;
-  const _DisconnectedView({required this.onConnect, required this.onLogout});
-
-  @override
-  Widget build(BuildContext context) {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Container(
-            padding: const EdgeInsets.all(24),
-            decoration: BoxDecoration(
-              color: cardColor,
-              shape: BoxShape.circle,
-              border: Border.all(color: glassBorder),
-            ),
-            child: const Icon(Icons.sensors_off_outlined, color: Color(0xFFCBD5E1), size: 64),
-          ),
-          const SizedBox(height: 24),
-          const Text(
-            'Gateway Offline',
-            style: TextStyle(color: Color(0xFF1E293B), fontSize: 22, fontWeight: FontWeight.bold),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Select a connection protocol to start monitoring.',
-            style: TextStyle(color: Color(0xFF64748B), fontSize: 14),
-          ),
-          const SizedBox(height: 24),
-          ElevatedButton.icon(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: accentColor,
-              shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-            ),
-            onPressed: onConnect,
-            icon: const Icon(Icons.link_outlined, color: Colors.black),
-            label: const Text('Choose Connection Protocol', style: TextStyle(color: Colors.black, fontWeight: FontWeight.bold)),
-          ),
-          const SizedBox(height: 12),
-          TextButton.icon(
-            onPressed: onLogout,
-            icon: const Icon(Icons.logout, color: Colors.redAccent, size: 18),
-            label: const Text('Log Out', style: TextStyle(color: Colors.redAccent, fontWeight: FontWeight.w600)),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-void _showSettingsModal(BuildContext context) {
-  showModalBottomSheet(
-    context: context,
-    isScrollControlled: true,
-    backgroundColor: sidebarColor,
-    shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
-    builder: (ctx) {
-      return Consumer<GatewayProvider>(
-        builder: (context, gateway, child) {
-          return Padding(
-            padding: EdgeInsets.only(
-              left: 24,
-              right: 24,
-              top: 24,
-              bottom: 24 + MediaQuery.of(context).viewInsets.bottom,
-            ),
-            child: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                    children: [
-                      const Text('Connection Settings', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold)),
-                      IconButton(icon: const Icon(Icons.close, color: Color(0xFF94A3B8)), onPressed: () => Navigator.pop(context)),
-                    ],
-                  ),
-                  const SizedBox(height: 24),
-                  _field('Device IP Address', gateway.ipAddress, gateway.setIpAddress),
-                  const SizedBox(height: 12),
-                  _field('Username', gateway.wifiUser, (v) => gateway.setWifiCredentials(v, gateway.wifiPass)),
-                  const SizedBox(height: 12),
-                  _field('Password', gateway.wifiPass, (v) => gateway.setWifiCredentials(gateway.wifiUser, v), obscure: true),
-                  const SizedBox(height: 12),
-                  _field('Data Logging Interval (seconds)', gateway.logIntervalSecs.toString(), (v) {
-                    final secs = int.tryParse(v);
-                    if (secs != null && secs > 0) {
-                      gateway.saveLogInterval(secs);
-                    }
-                  }),
-                  const SizedBox(height: 28),
-                  SizedBox(
-                    width: double.infinity,
-                    height: 48,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: accentColor,
-                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
-                      ),
-                      onPressed: () {
-                        gateway.connect();
-                        Navigator.pop(context);
-                      },
-                      child: const Text('CONNECT', style: TextStyle(fontWeight: FontWeight.bold, color: Colors.black)),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          );
-        },
-      );
-    },
-  );
-}
-
-// ===========================================================================
-// Role-Based Views: Login Screen & Customer Dashboard
-// ===========================================================================
-
-class _LoginScreen extends StatefulWidget {
-  final Function(UserRole) onLogin;
-  const _LoginScreen({required this.onLogin});
-
-  @override
-  State<_LoginScreen> createState() => _LoginScreenState();
-}
-
-class _LoginScreenState extends State<_LoginScreen> {
-  final _userController = TextEditingController(text: 'boss@rich.com');
-  final _passController = TextEditingController();
-  String? _error;
-
-  void _submit() {
-    final user = _userController.text.trim();
-    final pass = _passController.text.trim();
-
-    if ((user == 'admin' || user == 'boss@rich.com') && pass == 'admin') {
-      setState(() => _error = null);
-      widget.onLogin(UserRole.admin);
-    } else if (user == 'customer' && pass == 'customer') {
-      setState(() => _error = null);
-      widget.onLogin(UserRole.customer);
-    } else {
-      setState(() => _error = 'Invalid credentials. Try boss@rich.com/admin or customer/customer.');
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Theme(
-      data: ThemeData.light().copyWith(
-        scaffoldBackgroundColor: const Color(0xFFF4F7F6),
-        primaryColor: const Color(0xFF2563EB),
-        colorScheme: const ColorScheme.light(
-          primary: Color(0xFF2563EB),
-          surface: Colors.white,
-        ),
-      ),
-      child: Scaffold(
-        backgroundColor: const Color(0xFFF4F7F6),
-        body: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 16),
-            child: SizedBox(
-              width: 380,
-              child: Column(
-                mainAxisAlignment: MainAxisAlignment.center,
-                crossAxisAlignment: CrossAxisAlignment.center,
-                children: [
-                  // T-Sense logo matching brand image
-                  const TSenseLogo(width: 220, height: 70),
-                  const SizedBox(height: 36),
-                  
-                  // Main Header Title
-                  const Text(
-                    'Hub Admin Access',
-                    style: TextStyle(
-                      fontSize: 23,
-                      fontWeight: FontWeight.w600,
-                      color: Color(0xFF203562),
-                      letterSpacing: -0.5,
-                    ),
-                  ),
-                  const SizedBox(height: 6),
-                  
-                  // Subtitle
-                  const Text(
-                    'Sign in to your T-Sense gateway',
-                    style: TextStyle(
-                      fontSize: 13.5,
-                      color: Color(0xFF7E8B9B),
-                      fontWeight: FontWeight.w400,
-                    ),
-                  ),
-                  const SizedBox(height: 28),
-
-                  // Email Address Input
-                  TextField(
-                    controller: _userController,
-                    keyboardType: TextInputType.emailAddress,
-                    decoration: InputDecoration(
-                      prefixIcon: const Icon(
-                        Icons.email_outlined,
-                        color: Color(0xFF475569),
-                        size: 20,
-                      ),
-                      labelText: 'Email address',
-                      labelStyle: const TextStyle(
-                        color: Color(0xFF7F8C8D),
-                        fontSize: 13.5,
-                      ),
-                      floatingLabelBehavior: FloatingLabelBehavior.auto,
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide(
-                          color: Colors.grey.withOpacity(0.25),
-                          width: 1.0,
-                        ),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: const BorderSide(
-                          color: Color(0xFF2563EB),
-                          width: 1.5,
-                        ),
-                      ),
-                      filled: true,
-                      fillColor: const Color(0xFFF3F6F5),
-                      contentPadding: const EdgeInsets.symmetric(
-                        vertical: 14,
-                        horizontal: 12,
-                      ),
-                    ),
-                    style: const TextStyle(
-                      color: Color(0xFF1E293B),
-                      fontSize: 14.5,
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-
-                  // Password Input
-                  TextField(
-                    controller: _passController,
-                    obscureText: true,
-                    decoration: InputDecoration(
-                      prefixIcon: const Icon(
-                        Icons.lock_outline,
-                        color: Color(0xFF475569),
-                        size: 20,
-                      ),
-                      labelText: 'Password',
-                      labelStyle: const TextStyle(
-                        color: Color(0xFF7F8C8D),
-                        fontSize: 13.5,
-                      ),
-                      floatingLabelBehavior: FloatingLabelBehavior.auto,
-                      enabledBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: BorderSide(
-                          color: Colors.grey.withOpacity(0.25),
-                          width: 1.0,
-                        ),
-                      ),
-                      focusedBorder: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(8),
-                        borderSide: const BorderSide(
-                          color: Color(0xFF2563EB),
-                          width: 1.5,
-                        ),
-                      ),
-                      filled: true,
-                      fillColor: const Color(0xFFF3F6F5),
-                      contentPadding: const EdgeInsets.symmetric(
-                        vertical: 14,
-                        horizontal: 12,
-                      ),
-                    ),
-                    style: const TextStyle(
-                      color: Color(0xFF1E293B),
-                      fontSize: 14.5,
-                    ),
-                    onSubmitted: (_) => _submit(),
-                  ),
-
-                  if (_error != null) ...[
-                    const SizedBox(height: 16),
-                    Text(
-                      _error!,
-                      style: const TextStyle(
-                        color: Color(0xFFDC2626),
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.w500,
-                      ),
-                      textAlign: TextAlign.center,
-                    ),
-                  ],
-
-                  const SizedBox(height: 24),
-
-                  // Login to System Button
-                  SizedBox(
-                    width: double.infinity,
-                    height: 48,
-                    child: ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF1D4ED8),
-                        foregroundColor: Colors.white,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(8),
-                        ),
-                        elevation: 0,
-                      ),
-                      onPressed: _submit,
-                      child: const Text(
-                        'Login to System',
-                        style: TextStyle(
-                          fontSize: 14.5,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: 0.1,
-                        ),
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 20),
-
-                  // Register link
-                  GestureDetector(
-                    onTap: () {},
-                    child: RichText(
-                      text: const TextSpan(
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: Color(0xFF6B7280),
-                        ),
-                        children: [
-                          TextSpan(text: "Don't have an account? "),
-                          TextSpan(
-                            text: "Register",
-                            style: TextStyle(
-                              color: Color(0xFF2563EB),
-                              fontWeight: FontWeight.w600,
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  const SizedBox(height: 24),
-                  
-                  // Demo helpers
-                  Text(
-                    'Demo Access:\nAdmin: boss@rich.com / admin\nCustomer: customer / customer',
-                    textAlign: TextAlign.center,
-                    style: TextStyle(
-                      color: Colors.grey.withOpacity(0.6),
-                      fontSize: 10.5,
-                      height: 1.5,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ),
-      ),
     );
   }
 }
@@ -2576,20 +2285,18 @@ class _CustomerDashboard extends StatelessWidget {
   Widget build(BuildContext context) {
     return Consumer<GatewayProvider>(
       builder: (context, gateway, _) {
-        final isOffline = gateway.state == GatewayState.disconnected || gateway.ports.isEmpty;
+        final isOffline = !gateway.deviceOnline;
+        final device = gateway.selectedCloudDevice;
 
         return Scaffold(
           backgroundColor: const Color(0xFFF4F7F6),
           appBar: AppBar(
             backgroundColor: Colors.white,
             elevation: 0.5,
-            leading: IconButton(
-              icon: const Icon(Icons.arrow_back, color: Color(0xFF475569)),
-              onPressed: onLogout,
-            ),
-            title: const Text(
-              'Server Room',
-              style: TextStyle(
+            title: Text(
+              device?.name ?? 'T-Sense',
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(
                 color: Color(0xFF2C3E50),
                 fontSize: 18,
                 fontWeight: FontWeight.w600,
@@ -2630,14 +2337,10 @@ class _CustomerDashboard extends StatelessWidget {
                 ),
               ),
               const SizedBox(width: 8),
-              // Download Icon next to status indicator
               IconButton(
-                icon: const Icon(Icons.download_rounded, color: Color(0xFF475569), size: 20),
-                onPressed: () {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    const SnackBar(content: Text('Exporting logs...')),
-                  );
-                },
+                icon: const Icon(Icons.logout, color: Colors.redAccent, size: 20),
+                tooltip: 'Log Out',
+                onPressed: onLogout,
               ),
               const SizedBox(width: 8),
             ],
@@ -2651,11 +2354,10 @@ class _CustomerDashboard extends StatelessWidget {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    // 1. Device Info Card (Full Width)
-                    _buildDeviceInfoCard(gateway),
-                    const SizedBox(height: 24),
+                    ConnectionBanner(gateway: gateway),
+                    DeviceSwitcherBar(gateway: gateway),
 
-                    // 2. Sensors Section Title
+                    // Sensors Section Title
                     const Text(
                       'Sensors',
                       style: TextStyle(
@@ -2670,8 +2372,13 @@ class _CustomerDashboard extends StatelessWidget {
                     _buildSensorsGrid(gateway),
                     const SizedBox(height: 24),
 
-                    // 4. Temperature History Card
+                    // Temperature History Card
                     _buildTemperatureHistoryCard(gateway),
+                    const SizedBox(height: 24),
+
+                    CloudAlertsView(gateway: gateway),
+                    const SizedBox(height: 24),
+                    _buildDeviceInfoCard(gateway),
                   ],
                 ),
               ),
@@ -2683,25 +2390,14 @@ class _CustomerDashboard extends StatelessWidget {
   }
 
   Widget _buildDeviceInfoCard(GatewayProvider gateway) {
-    final ip = gateway.ipAddress.isEmpty ? '127.0.0.1' : gateway.ipAddress;
-    final model = gateway.modelName.isEmpty ? 'T-Sense GW' : gateway.modelName;
+    final lastIp = gateway.selectedCloudDevice?.lastIp ?? '';
+    final ip = lastIp.isEmpty ? '--' : lastIp;
+    final model = gateway.modelName.isEmpty ? '--' : gateway.modelName;
     final fw = gateway.fwVersion.isEmpty ? '--' : gateway.fwVersion;
-    final deviceId = gateway.deviceId.isEmpty ? 'A1B2C3D4E5F6' : gateway.deviceId;
+    final deviceId = gateway.deviceId.isEmpty ? '--' : gateway.deviceId;
     final mac = gateway.macAddress.isEmpty ? '--' : gateway.macAddress;
 
-    String lastSeenStr = 'Never';
-    if (gateway.lastSeen != null) {
-      final diff = DateTime.now().difference(gateway.lastSeen!);
-      if (diff.inSeconds < 5) {
-        lastSeenStr = 'Just now';
-      } else if (diff.inSeconds < 60) {
-        lastSeenStr = '${diff.inSeconds}s ago';
-      } else if (diff.inMinutes < 60) {
-        lastSeenStr = '${diff.inMinutes}m ago';
-      } else {
-        lastSeenStr = '${diff.inHours}h ago';
-      }
-    }
+    final lastSeenStr = timeAgo(gateway.lastSeen);
 
     return Container(
       width: double.infinity,
@@ -2760,12 +2456,14 @@ class _CustomerDashboard extends StatelessWidget {
             ),
           ),
         ),
-        Text(
-          value,
-          style: const TextStyle(
-            fontSize: 13,
-            color: Color(0xFF2D3748),
-            fontWeight: FontWeight.w600,
+        Expanded(
+          child: Text(
+            value,
+            style: const TextStyle(
+              fontSize: 13,
+              color: Color(0xFF2D3748),
+              fontWeight: FontWeight.w600,
+            ),
           ),
         ),
       ],
@@ -2773,12 +2471,10 @@ class _CustomerDashboard extends StatelessWidget {
   }
 
   Widget _buildSensorsGrid(GatewayProvider gateway) {
-    final ports = gateway.ports.isEmpty
-        ? [
-            SensorPort(port: 1, name: 'Port 1', temp: null, conn: false),
-            SensorPort(port: 2, name: 'Port 2', temp: null, conn: false),
-          ]
-        : gateway.ports;
+    final ports = gateway.ports;
+    if (ports.isEmpty) {
+      return const Text('No readings yet.', style: TextStyle(color: Color(0xFF8A99AD), fontSize: 13));
+    }
 
     return Wrap(
       spacing: 16,
@@ -2818,10 +2514,10 @@ class _CustomerDashboard extends StatelessWidget {
               ),
               Text(
                 isConn && temp != null ? '${temp.toStringAsFixed(1)}°C' : '--',
-                style: const TextStyle(
+                style: TextStyle(
                   fontSize: 28,
                   fontWeight: FontWeight.w900,
-                  color: Color(0xFF10B981),
+                  color: gateway.isOutOfRange(temp) ? const Color(0xFFDC2626) : const Color(0xFF10B981),
                 ),
               ),
               Column(
@@ -2838,6 +2534,8 @@ class _CustomerDashboard extends StatelessWidget {
                   const SizedBox(height: 2),
                   Text(
                     p.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
                       fontSize: 11,
                       color: Color(0xFF64748B),
@@ -2853,6 +2551,17 @@ class _CustomerDashboard extends StatelessWidget {
   }
 
   Widget _buildTemperatureHistoryCard(GatewayProvider gateway) {
+    // Fit the axis to the data: a fixed 15-40°C range hid every cold room.
+    final temps = [
+      for (final snap in gateway.history)
+        for (final p in snap.ports)
+          if (p.conn && p.temp != null) p.temp!,
+    ];
+    final minY = temps.isEmpty ? 0.0 : (temps.reduce(math.min) - 1).floorToDouble();
+    final maxY = temps.isEmpty ? 1.0 : (temps.reduce(math.max) + 1).ceilToDouble();
+    final yInterval = math.max(1.0, ((maxY - minY) / 5).ceilToDouble());
+    final xInterval = math.max(1.0, (gateway.history.length / 4).floorToDouble());
+
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(20),
@@ -2880,9 +2589,9 @@ class _CustomerDashboard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: 2),
-          const Text(
-            'Last 60 readings',
-            style: TextStyle(
+          Text(
+            'Last ${gateway.history.length} readings',
+            style: const TextStyle(
               fontSize: 11,
               color: Color(0xFF8A99AD),
             ),
@@ -2890,7 +2599,7 @@ class _CustomerDashboard extends StatelessWidget {
           const SizedBox(height: 24),
           SizedBox(
             height: 220,
-            child: gateway.history.isEmpty
+            child: temps.length < 2 || gateway.history.length < 2
                 ? const Center(
                     child: Text(
                       'No temperature readings available.',
@@ -2914,7 +2623,7 @@ class _CustomerDashboard extends StatelessWidget {
                         leftTitles: AxisTitles(
                           sideTitles: SideTitles(
                             showTitles: true,
-                            interval: 5,
+                            interval: yInterval,
                             getTitlesWidget: (value, meta) {
                               return Text(
                                 '${value.toInt()}°C',
@@ -2930,11 +2639,13 @@ class _CustomerDashboard extends StatelessWidget {
                         bottomTitles: AxisTitles(
                           sideTitles: SideTitles(
                             showTitles: true,
+                            interval: xInterval,
                             getTitlesWidget: (value, meta) {
                               final int idx = value.toInt();
-                              if (idx % 10 == 0 && idx < gateway.history.length) {
+                              if (idx % xInterval.toInt() == 0 && idx < gateway.history.length) {
+                                final t = gateway.history[idx].timestamp;
                                 return Text(
-                                  '${idx}s',
+                                  '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}',
                                   style: const TextStyle(
                                     color: Color(0xFF8A99AD),
                                     fontSize: 9,
@@ -2949,8 +2660,8 @@ class _CustomerDashboard extends StatelessWidget {
                       borderData: FlBorderData(show: false),
                       minX: 0,
                       maxX: (gateway.history.length - 1).toDouble(),
-                      minY: 15,
-                      maxY: 40,
+                      minY: minY,
+                      maxY: maxY,
                       lineBarsData: _buildHistoryLineBars(gateway),
                     ),
                   ),
@@ -2986,7 +2697,6 @@ class _CustomerDashboard extends StatelessWidget {
 
       return LineChartBarData(
         spots: entry.value,
-        isCurved: true,
         color: lineBarColor,
         barWidth: 2,
         isStrokeCapRound: true,

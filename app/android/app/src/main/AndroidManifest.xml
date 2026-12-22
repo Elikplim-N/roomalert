@@ -1,4 +1,6 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Debug builds get this from src/debug; release builds need it declared here. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
     <application
         android:label="tsense"
         android:name="${applicationName}"

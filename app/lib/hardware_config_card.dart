@@ -99,6 +99,9 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
   bool _saving = false;
   bool _scanning = false;
   List<ScannedProbe> _scanned = [];
+  bool _scanOutputs = false;
+  String? _status; // outcome of the last scan/save, shown inline
+  bool _statusIsError = false;
   int _finderPin = 2;
   String _finderMode = 'blink';
 
@@ -151,6 +154,43 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
     return null;
   }
 
+  void _setStatus(String text, {bool error = false}) {
+    if (!mounted) return;
+    setState(() {
+      _status = text;
+      _statusIsError = error;
+    });
+  }
+
+  void _applyDetected() {
+    final before = List<int>.from(_ledPins);
+    final hadRelay = _relayPin, hadBuzzer = _buzzerPin;
+    final pins = applyDetectedPins(
+      detected: _scanned.map((p) => p.pin).toList(),
+      sensorPins: _sensorPins,
+      ledPins: _ledPins,
+      relayPin: _relayPin,
+      buzzerPin: _buzzerPin,
+    );
+    setState(() {
+      _dirty = true;
+      _sensors = _scanned.length.clamp(1, maxSensors);
+      _sensorPins = pins.sensorPins;
+      _ledPins = pins.ledPins;
+      _relayPin = pins.relayPin;
+      _buzzerPin = pins.buzzerPin;
+    });
+    final moved = [
+      for (int i = 0; i < _sensors; i++)
+        if (before[i] != _ledPins[i]) 'Zone ${i + 1} LED moved to GPIO ${_ledPins[i]}',
+      if (hadRelay != _relayPin) 'relay disabled',
+      if (hadBuzzer != _buzzerPin) 'buzzer disabled',
+    ];
+    _setStatus('Probe pins filled in below, not saved yet.'
+        '${moved.isEmpty ? '' : ' To avoid conflicts: ${moved.join(', ')}.'}'
+        ' Check the LEDs with the bulb buttons, then tap Save.');
+  }
+
   void _applyPreset(_BoardPreset p) {
     setState(() {
       _dirty = true;
@@ -167,24 +207,22 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
     setState(() {
       _scanning = true;
       _scanned = [];
+      _status = null;
     });
     try {
-      final results = await widget.gateway.scanForProbes();
+      final result = await widget.gateway.scanForProbes(includeOutputs: _scanOutputs);
       if (!mounted) return;
-      setState(() => _scanned = results);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(results.isEmpty
-              ? 'No DS18B20 probes responded on any candidate GPIO.'
-              : 'Found ${results.length} probe pin(s)!'),
-          behavior: SnackBarBehavior.floating,
-        ),
-      );
-    } catch (e) {
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Probe scan failed: $e'), behavior: SnackBarBehavior.floating),
-      );
+      setState(() => _scanned = result.found);
+      final skipped = result.skipped.isEmpty
+          ? ''
+          : ' Skipped relay/buzzer pins: GPIO ${result.skipped.join(', ')}.';
+      if (result.found.isEmpty) {
+        _setStatus('No probes answered.$skipped Check the probe wiring and its 4.7k resistor, then scan again.', error: true);
+      } else {
+        _setStatus('Found probes on ${result.found.length} pin(s).$skipped');
+      }
+    } on BoardException catch (e) {
+      _setStatus(e.message, error: true);
     } finally {
       if (mounted) setState(() => _scanning = false);
     }
@@ -196,7 +234,8 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text(err ?? 'Pulsing GPIO $pin ($mode) for 1.5s...'),
+        content: Text(err ?? 'Testing GPIO $pin now. Watch or listen to the board.'),
+        backgroundColor: err == null ? null : _danger,
         behavior: SnackBarBehavior.floating,
       ),
     );
@@ -222,17 +261,22 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
       reboot: true,
     );
     if (!mounted) return;
-    setState(() {
-      _saving = false;
-      if (err == null) _dirty = false;
-    });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(err ?? 'Pin layout saved to NVS + SD! Device is rebooting...'),
-        backgroundColor: err == null ? _accent : _danger,
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
+    if (err != null) {
+      setState(() => _saving = false);
+      _setStatus('Not saved: $err', error: true);
+      return;
+    }
+    setState(() => _dirty = false);
+    _setStatus('Saved. Waiting for the board to restart...');
+    final back = await widget.gateway.waitForBoard();
+    if (!mounted) return;
+    setState(() => _saving = false);
+    if (back) {
+      _setStatus('Done. The board restarted with the new pins.');
+    } else {
+      _setStatus('Saved, but the board has not come back yet. Your phone may have left its Wi-Fi: rejoin "RoomAlert".',
+          error: true);
+    }
   }
 
   @override
@@ -330,8 +374,8 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
                   label: Text(_scanning ? 'Scanning GPIOs...' : 'Auto-Scan Probes',
                       style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
+                Wrap(
+                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
                     const Text('Pin Tester: ', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600)),
                     DropdownButton<int>(
@@ -367,6 +411,31 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
               ],
             ),
 
+            Row(
+              children: [
+                Checkbox(
+                  value: _scanOutputs,
+                  onChanged: _scanning ? null : (v) => setState(() => _scanOutputs = v ?? false),
+                ),
+                const Expanded(
+                  child: Text('Also scan the relay and buzzer pins (they may click or beep)',
+                      style: TextStyle(fontSize: 12, color: _muted)),
+                ),
+              ],
+            ),
+            if (_status != null)
+              Container(
+                width: double.infinity,
+                margin: const EdgeInsets.only(top: 8),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: _statusIsError ? const Color(0xFFFEF2F2) : const Color(0xFFEFF6FF),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Text(_status!,
+                    style: TextStyle(fontSize: 12, color: _statusIsError ? _danger : const Color(0xFF1E40AF))),
+              ),
+
             if (_scanned.isNotEmpty) ...[
               const SizedBox(height: 12),
               Container(
@@ -382,20 +451,14 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
                     Row(
                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
                       children: [
-                        Text(
-                          'Detected ${_scanned.length} probe bus(es):',
-                          style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
+                        Expanded(
+                          child: Text(
+                            'Probes on ${_scanned.length} pin(s)',
+                            style: const TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: Color(0xFF065F46)),
+                          ),
                         ),
                         TextButton(
-                          onPressed: () {
-                            setState(() {
-                              _dirty = true;
-                              _sensors = _scanned.length.clamp(1, maxSensors);
-                              for (int i = 0; i < _sensors; i++) {
-                                _sensorPins[i] = _scanned[i].pin;
-                              }
-                            });
-                          },
+                          onPressed: _applyDetected,
                           child: const Text('Apply Detected Pins', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold)),
                         ),
                       ],
@@ -406,7 +469,9 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
                       children: _scanned
                           .map((s) => Chip(
                                 label: Text(
-                                  'GPIO ${s.pin} (${s.temp != null ? '${s.temp!.toStringAsFixed(1)}°C' : 'detected'})',
+                                  'GPIO ${s.pin}: ${s.temp != null ? '${s.temp!.toStringAsFixed(1)}°C' : 'detected'}'
+                                  '${s.count > 1 ? ' (${s.count} probes on one pin, only the first is used)' : ''}'
+                                  '${s.configured ? '' : ' (new)'}',
                                   style: const TextStyle(fontSize: 11),
                                 ),
                               ))
@@ -420,11 +485,16 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
             const Divider(color: _borderColor, height: 28),
 
             // Sensor count selector
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 12,
+              runSpacing: 8,
               children: [
                 const Text('Active Sensor Ports', style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold)),
                 SegmentedButton<int>(
+                  showSelectedIcon: false,
+                  style: const ButtonStyle(visualDensity: VisualDensity.compact),
                   segments: const [
                     ButtonSegment(value: 1, label: Text('1')),
                     ButtonSegment(value: 2, label: Text('2')),
@@ -609,7 +679,7 @@ class _HardwarePinConfigCardState extends State<HardwarePinConfigCard> {
                     if (!context.mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
-                        content: Text(err ?? 'Requested immediate OTA firmware check on device!'),
+                        content: Text(err ?? 'Checking. If a newer version is published, the board installs it and restarts.'),
                         behavior: SnackBarBehavior.floating,
                       ),
                     );
@@ -757,6 +827,20 @@ class _CloudUplinkCardState extends State<CloudUplinkCard> {
               ),
             ],
           ),
+          if (widget.gateway.uplink != null) ...[
+            const SizedBox(height: 14),
+            Row(
+              children: [
+                Icon(
+                  widget.gateway.uplink!.ok ? Icons.check_circle : Icons.info_outline,
+                  size: 18,
+                  color: widget.gateway.uplink!.ok ? _accent : const Color(0xFFD97706),
+                ),
+                const SizedBox(width: 10),
+                Expanded(child: Text(widget.gateway.uplink!.message, style: const TextStyle(fontSize: 12, color: _slate))),
+              ],
+            ),
+          ],
           const SizedBox(height: 16),
           TextField(
             controller: _urlCtrl,
@@ -807,9 +891,10 @@ class _CloudUplinkCardState extends State<CloudUplinkCard> {
                       );
                       if (!context.mounted) return;
                       setState(() => _saving = false);
+                      if (err == null) _keyCtrl.clear();
                       ScaffoldMessenger.of(context).showSnackBar(
                         SnackBar(
-                          content: Text(err ?? 'Cloud uplink saved to ESP32 NVS + SD!'),
+                          content: Text(err ?? 'Saved. The board is sending a test reading; watch the status above.'),
                           backgroundColor: err == null ? _accent : _danger,
                           behavior: SnackBarBehavior.floating,
                         ),
@@ -870,21 +955,13 @@ class _RenderCloudMonitorCardState extends State<RenderCloudMonitorCard> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+          const Text('Data Source', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: _slate)),
+          const SizedBox(height: 3),
+          const Text('Local LAN talks to one board on site. Render Cloud shows every device in your company from anywhere.',
+              style: TextStyle(fontSize: 11, color: _muted)),
+          const SizedBox(height: 12),
+          Wrap(
             children: [
-              const Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text('Data Source Mode (Local LAN vs Render Cloud)',
-                        style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: _slate)),
-                    SizedBox(height: 3),
-                    Text('Use Local LAN/AP to configure hardware pins on-site, or Render Cloud to monitor devices remotely.',
-                        style: TextStyle(fontSize: 11, color: _muted)),
-                  ],
-                ),
-              ),
               SegmentedButton<ConnectionMode>(
                 segments: const [
                   ButtonSegment(value: ConnectionMode.lan, label: Text('Local LAN')),
@@ -895,7 +972,14 @@ class _RenderCloudMonitorCardState extends State<RenderCloudMonitorCard> {
               ),
             ],
           ),
-          if (gw.isCloudMode) ...[
+          if (gw.cloudToken.isNotEmpty) ...[
+            const SizedBox(height: 14),
+            Text(
+              'Signed in as ${gw.cloudUserEmail}${gw.cloudCompany.isEmpty ? '' : ' (${gw.cloudCompany})'}',
+              style: const TextStyle(fontSize: 13, color: _slate, fontWeight: FontWeight.w600),
+            ),
+            Text(gw.cloudBaseUrl, style: const TextStyle(fontSize: 12, color: _muted)),
+          ] else if (gw.isCloudMode) ...[
             const SizedBox(height: 16),
             TextField(
               controller: _urlCtrl,
@@ -957,31 +1041,6 @@ class _RenderCloudMonitorCardState extends State<RenderCloudMonitorCard> {
                   icon: const Icon(Icons.login, size: 16),
                   label: Text(_loading ? 'Signing in...' : 'Sign In & Load Devices'),
                 ),
-                const SizedBox(width: 12),
-                if (gw.cloudDevices.isNotEmpty)
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      value: gw.cloudDevices.any((d) => d.deviceId == gw.cloudSelectedDeviceId)
-                          ? gw.cloudSelectedDeviceId
-                          : gw.cloudDevices.first.deviceId,
-                      decoration: InputDecoration(
-                        labelText: 'Active Cloud Device',
-                        contentPadding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
-                        border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
-                      ),
-                      items: gw.cloudDevices
-                          .map((d) => DropdownMenuItem(
-                                value: d.deviceId,
-                                child: Text('${d.name} (${d.deviceId}) ${d.online ? "●" : "○"}',
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(fontSize: 12)),
-                              ))
-                          .toList(),
-                      onChanged: (v) {
-                        if (v != null) gw.selectCloudDevice(v);
-                      },
-                    ),
-                  ),
               ],
             ),
           ],
